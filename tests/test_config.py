@@ -235,6 +235,39 @@ def test_settings_that_other_users_can_change_are_refused(tmp_path, what):
         assert load_config(file)
 
 
+def test_a_link_to_good_settings_is_only_as_safe_as_its_place(tmp_path, monkeypatch):
+    """Whoever can change the link can let it lead to another file at any time."""
+    good, place = tmp_path / "good", tmp_path / "place"
+    good.mkdir()
+    place.mkdir()
+    (good / "mine.yaml").write_text("motion: {max_speed_deg_s: 5}\n")
+    (good / "second.yaml").symlink_to("mine.yaml")
+    link = place / "local.yaml"
+    link.symlink_to("../good/second.yaml")
+    assert load_config(link).motion.max_speed_deg_s == 5
+    place.chmod(0o777)
+    with pytest.raises(ConfigError, match=f"can change {place}"):
+        load_config(link)
+
+    place.chmod(0o1777)  # like /tmp: everybody can change their own link, and this is not ours
+    assert load_config(link)
+    good.chmod(0o777)
+    with pytest.raises(ConfigError, match=r"can change .*good"):
+        load_config(link)
+    good.chmod(0o755)
+    look = config_module.Path.lstat
+
+    def somebody_elses(path):
+        s = look(path)
+        if path != link:
+            return s
+        return SimpleNamespace(st_uid=s.st_uid + 1, st_mode=s.st_mode, st_gid=s.st_gid)
+
+    monkeypatch.setattr(config_module.Path, "lstat", somebody_elses)
+    with pytest.raises(ConfigError, match=r"local\.yaml belongs to another user"):
+        load_config(link)
+
+
 def test_a_group_of_one_person_may_write(tmp_path, monkeypatch):
     file = tmp_path / "local.yaml"
     file.write_text("")

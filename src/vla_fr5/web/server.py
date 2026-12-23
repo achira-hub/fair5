@@ -396,7 +396,11 @@ class Handler(BaseHTTPRequestHandler):
             or not (length.isascii() and length.isdigit() and int(length) <= LONGEST_REQUEST)
         ):  # fmt: skip
             return self._refuse()
+        self.connection.settimeout(STRANGER_S)
         body = self.rfile.read(int(length))
+        self.connection.settimeout(None)
+        if not same(self._shown, self._door.key):
+            return self._refuse()  # the key has changed while somebody held the rest back
 
         def act() -> dict[str, Any]:
             try:

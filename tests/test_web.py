@@ -240,6 +240,29 @@ def test_a_thief_at_the_same_moment_does_not_get_the_new_key(browser, monkeypatc
     stream.close()
 
 
+@pytest.mark.parametrize("then", ["the key changes", "nothing comes"])
+def test_a_request_that_is_held_back_cannot_act_later(browser, monkeypatch, then):
+    """It was let in with a key that was right at its beginning."""
+    monkeypatch.setattr(web, "STRANGER_S", 0.5)
+    done = []
+    monkeypatch.setattr(web.Handler, "_act", lambda self, *what: done.append(what) or {})
+    begin = (
+        f"POST /api/alive HTTP/1.1\r\nHost: 127.0.0.1:{browser.port}\r\n"
+        f"Cookie: {browser.cookie}\r\nContent-Type: application/json\r\n"
+        "Content-Length: 2\r\n\r\n"
+    )
+    with socket.create_connection(("127.0.0.1", browser.port), 3) as thief:
+        thief.sendall(begin.encode())
+        time.sleep(0.2)
+        if then == "the key changes":
+            browser.server.key = "another"
+            thief.sendall(b"{}")
+            assert b" 403 " in thief.recv(99)
+        else:
+            assert thief.recv(99) == b""
+    assert not done
+
+
 def test_the_key_that_starts_the_browser_is_only_for_the_beginning(browser, monkeypatch):
     server = browser.server
     server._made -= web.ONCE_S + 1

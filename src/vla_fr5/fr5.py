@@ -106,7 +106,7 @@ def _load_sdk(sdk_path: str | None) -> Any:
                     f"{part} is a link that leads out of the folder of the FR5 SDK. Get the SDK "
                     "again with sim/fetch.sh"
                 )
-        check_only_ours(root, *parts)
+        check_only_ours(Path(sdk_path), root, *parts)
         if str(root) not in sys.path:
             sys.path.insert(0, str(root))
     try:

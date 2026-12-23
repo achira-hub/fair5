@@ -379,14 +379,28 @@ def _only_me(group: int) -> bool:
     return found.gr_name == me and set(found.gr_mem) <= {me}
 
 
+def _whole_way(path: Path, found: dict[Path, None]) -> dict[Path, None]:
+    """This path, all folders above it, and the same for every link among them. Whoever can change
+    one of these decides what is read in the end."""
+    for part in (path, *path.parents):
+        if part not in found:
+            found[part] = None
+            if part.is_symlink():
+                _whole_way(part.parent / part.readlink(), found)
+    return found
+
+
 def check_only_ours(*paths: Path) -> None:
     """Settings name programs that run here, and the list of passed tests lets the real FR5 move. So
     other users of this computer must not be able to change these files. Nor any folder above them,
     where they could put another file or folder in the place of this one."""
     trusted = {0, os.getuid(), PROJECT_ROOT.stat().st_uid}  # who can change this program anyway
-    there = [path.resolve() for path in paths if path.exists()]
-    for path in dict.fromkeys(x for own in there for x in (own, *own.parents)):
-        s = path.stat()
+    way: dict[Path, None] = {}
+    for path in paths:
+        if path.exists():
+            _whole_way(path.absolute(), way)
+    for path in way:
+        s = path.lstat()
         # In a folder like /tmp, everybody may add files, but only change their own.
         shared = stat.S_ISDIR(s.st_mode) and s.st_mode & stat.S_ISVTX
         by_group = s.st_mode & stat.S_IWGRP and not _only_me(s.st_gid)
@@ -395,7 +409,8 @@ def check_only_ours(*paths: Path) -> None:
                 f"{path} belongs to another user of this computer, who could change it. Make a "
                 "copy of your own and use that"
             )
-        if not shared and (by_group or s.st_mode & stat.S_IWOTH):
+        # A link has no rights of its own. Its folder and its owner decide.
+        if not stat.S_ISLNK(s.st_mode) and not shared and (by_group or s.st_mode & stat.S_IWOTH):
             raise ConfigError(
                 f"other users of this computer can change {path}. Give this command: "
                 f"chmod go-w {shlex.quote(str(path))}"
