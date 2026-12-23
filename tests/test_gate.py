@@ -371,6 +371,8 @@ def test_an_exchanged_fr5_is_noticed_through_its_real_driver(history, phase_4, m
     """The page asks a made-up FR5, with the maker's own SDK."""
     from fake_fr5 import SDK, FakeFr5
 
+    if not SDK.exists():
+        pytest.skip("needs sim/fetch.sh")
     from vla_fr5 import fr5
     from vla_fr5.bench.setup import hardware
 
