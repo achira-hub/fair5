@@ -208,6 +208,38 @@ def test_the_key_that_starts_the_browser_works_once_and_a_thief_is_noticed(brows
     assert browser.get(f"/?key={once}", Cookie="").status == 403 and len(warned) == 1
 
 
+def test_a_thief_at_the_same_moment_does_not_get_the_new_key(browser, monkeypatch):
+    """The key changes between the decision about a request and the answer to it."""
+    server, port = browser.server, browser.port
+    once, before = server._once, server.key
+    opens, send = server.opens, web.Handler.send_response
+
+    def opens_and_then_it_changes(key):
+        answer = opens(key)
+        opens(once)  # the browser of the person comes a moment later
+        return answer
+
+    monkeypatch.setattr(server, "opens", opens_and_then_it_changes)
+    thief = browser.get(f"/?key={once}", Cookie="").headers["Set-Cookie"]
+    assert server.key != before and server.key not in thief
+    monkeypatch.undo()
+
+    # The same with the stream of events: it was let in with a key that is no longer right.
+    browser.cookie = f"vla_fr5_{port}={server.key}"
+
+    def changed_meanwhile(self, code, *more):
+        server.key = "another"
+        send(self, code, *more)
+
+    monkeypatch.setattr(web.Handler, "send_response", changed_meanwhile)
+    stream = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    stream.request("GET", "/events", headers={"Cookie": browser.cookie})
+    answer = stream.getresponse()
+    while line := answer.readline():  # it ends at once, and tells nothing
+        assert not line.startswith(b"data:")
+    stream.close()
+
+
 def test_the_key_that_starts_the_browser_is_only_for_the_beginning(browser, monkeypatch):
     server = browser.server
     server._made -= web.ONCE_S + 1

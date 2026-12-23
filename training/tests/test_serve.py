@@ -205,7 +205,7 @@ def test_the_robot_gets_the_same_answer_as_an_offline_test(checkpoint, private):
                 break
         assert server.poll() is None, "".join(said)
         if private:
-            [file] = re.findall(r"-L 7447:(\S+)", "".join(said))
+            [file] = re.findall(r"-L 127\.0\.0\.1:7447:(\S+)", "".join(said))
             address = instead_of_ssh(file)
         assert ("WARNING" in "".join(said)) is not private
         model = LeRobotModel(address, robot, 30, CAMERAS)

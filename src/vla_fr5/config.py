@@ -381,11 +381,11 @@ def _only_me(group: int) -> bool:
 
 def check_only_ours(*paths: Path) -> None:
     """Settings name programs that run here, and the list of passed tests lets the real FR5 move. So
-    other users of this computer must not be able to change these files. Nor their folder, where
-    they could put another file in the place of this one."""
+    other users of this computer must not be able to change these files. Nor any folder above them,
+    where they could put another file or folder in the place of this one."""
     trusted = {0, os.getuid(), PROJECT_ROOT.stat().st_uid}  # who can change this program anyway
     there = [path.resolve() for path in paths if path.exists()]
-    for path in dict.fromkeys([*there, *(path.parent for path in there)]):
+    for path in dict.fromkeys(x for own in there for x in (own, *own.parents)):
         s = path.stat()
         # In a folder like /tmp, everybody may add files, but only change their own.
         shared = stat.S_ISDIR(s.st_mode) and s.st_mode & stat.S_ISVTX

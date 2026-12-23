@@ -34,7 +34,7 @@ from typing import Any
 
 import numpy as np
 
-from .config import check_only_ours
+from .config import ConfigError, check_only_ours
 from .interfaces import Array, DriverError, Follower, FollowerSample
 from .kinematics import identify
 from .network import check_reachable
@@ -96,9 +96,19 @@ class _Transport(xmlrpc.client.Transport):
 
 def _load_sdk(sdk_path: str | None) -> Any:
     if sdk_path:  # it becomes a part of this program
-        check_only_ours(Path(sdk_path), *Path(sdk_path).glob("fairino/*"))
-        if sdk_path not in sys.path:
-            sys.path.insert(0, sdk_path)
+        # All of it: Python would also take a `socket.py` from there for its own.
+        root = Path(sdk_path).resolve()
+        parts = list(root.rglob("*"))
+        for part in parts:
+            # `rglob` does not look into a linked folder, but Python does.
+            if part.is_symlink() and not part.resolve().is_relative_to(root):
+                raise ConfigError(
+                    f"{part} is a link that leads out of the folder of the FR5 SDK. Get the SDK "
+                    "again with sim/fetch.sh"
+                )
+        check_only_ours(root, *parts)
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
     try:
         return importlib.import_module("fairino.Robot")
     except ImportError as e:

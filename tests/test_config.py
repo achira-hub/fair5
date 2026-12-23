@@ -1,6 +1,8 @@
 import grp
 import os
 import pwd
+import re
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -216,20 +218,20 @@ def test_a_real_follower_never_moves_on_a_mock_pedal(mock):
 # --- files that decide what runs here and whether the FR5 may move
 
 
-@pytest.mark.parametrize("what", ["the file", "its folder"])
+@pytest.mark.parametrize("what", ["the file", "its folder", "a folder above"])
 def test_settings_that_other_users_can_change_are_refused(tmp_path, what):
     """They name programs that this one starts."""
-    folder = tmp_path / "my settings"
-    folder.mkdir()
+    folder = tmp_path / "my project" / "my settings"
+    folder.mkdir(parents=True)
     file = folder / "local.yaml"
     file.write_text("motion: {max_speed_deg_s: 5}\n")
     assert load_config(file).motion.max_speed_deg_s == 5
-    open_one = file if what == "the file" else folder
+    open_one = {"the file": file, "its folder": folder}.get(what, folder.parent)
     open_one.chmod(0o777)
     with pytest.raises(ConfigError, match=f"chmod go-w '{open_one}'"):
         load_config(file)
-    if what == "its folder":
-        folder.chmod(0o1777)  # like /tmp: others can only change what is theirs
+    if what != "the file":
+        open_one.chmod(0o1777)  # like /tmp: others can only change what is theirs
         assert load_config(file)
 
 
@@ -267,10 +269,27 @@ def test_passed_tests_that_others_can_write_count_as_nothing(tmp_path):
         History(file).lines()
 
 
-def test_an_sdk_that_others_can_change_is_not_loaded(tmp_path):
-    (tmp_path / "fairino").mkdir()
-    program = tmp_path / "fairino" / "Robot.py"
+@pytest.mark.parametrize("which", ["fairino/Robot.py", "fairino/more/part.py", "socket.py"])
+def test_an_sdk_that_others_can_change_is_not_loaded(tmp_path, which):
+    (tmp_path / "fairino" / "more").mkdir(parents=True)
+    (tmp_path / "fairino" / "Robot.py").write_text("raise SystemExit('this ran')\n")
+    (tmp_path / which).touch()
+    (tmp_path / which).chmod(0o666)
+    with pytest.raises(ConfigError, match=re.escape(which)):
+        _load_sdk(str(tmp_path))
+    assert str(tmp_path.resolve()) not in sys.path
+
+
+@pytest.mark.parametrize("linked", ["fairino", "fairino/more"])
+def test_an_sdk_with_a_link_to_another_place_is_not_loaded(tmp_path, linked):
+    """Nobody has looked at what lies there."""
+    sdk, elsewhere = tmp_path / "sdk", tmp_path / "elsewhere"
+    (sdk / linked).parent.mkdir(parents=True)
+    elsewhere.mkdir()
+    program = elsewhere / "Robot.py"
     program.write_text("raise SystemExit('this ran')\n")
     program.chmod(0o666)
-    with pytest.raises(ConfigError, match=r"Robot\.py"):
-        _load_sdk(str(tmp_path))
+    (sdk / linked).symlink_to(elsewhere)
+    with pytest.raises(ConfigError, match="leads out of the folder of the FR5 SDK"):
+        _load_sdk(str(sdk))
+    assert str(sdk.resolve()) not in sys.path

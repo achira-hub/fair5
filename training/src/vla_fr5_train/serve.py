@@ -134,7 +134,8 @@ def tunnel(address: str) -> str:
     """The command for the robot computer. Under Slurm, the way leads through the login computer.
 
     It ends at once if another program has the port there already. Otherwise it would seem to work,
-    and the robot would talk to that other program."""
+    and the robot would talk to that other program. For this, the address before the port matters:
+    without it, `ssh` is content if it gets the port of only one of 127.0.0.1 and ::1."""
     if address.startswith(PRIVATE):
         there = shlex.quote(address.removeprefix(PRIVATE))
     else:
@@ -142,7 +143,7 @@ def tunnel(address: str) -> str:
     me, here = getpass.getuser(), os.environ.get("SLURMD_NODENAME") or socket.gethostname()
     login = os.environ.get("SLURM_SUBMIT_HOST")
     through = f"-J {me}@{login} " if login and login != here else ""
-    return f"ssh -N -o ExitOnForwardFailure=yes {through}-L 7447:{there} {me}@{here}"
+    return f"ssh -N -o ExitOnForwardFailure=yes {through}-L 127.0.0.1:7447:{there} {me}@{here}"
 
 
 def warn_if_useless(checkpoint: Path) -> None:

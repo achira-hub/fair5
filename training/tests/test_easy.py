@@ -315,10 +315,10 @@ def test_the_tunnel_command_leads_through_the_login_computer(monkeypatch):
     for name in ("SLURMD_NODENAME", "SLURM_SUBMIT_HOST"):
         monkeypatch.delenv(name, raising=False)
     ssh = "ssh -N -o ExitOnForwardFailure=yes"
-    assert serve.tunnel("tcp/127.0.0.1:7447") == f"{ssh} -L 7447:127.0.0.1:7447 me@gpubox"
+    assert serve.tunnel("tcp/127.0.0.1:7447") == f"{ssh} -L 127.0.0.1:7447:127.0.0.1:7447 me@gpubox"
     monkeypatch.setenv("SLURMD_NODENAME", "node7")
     monkeypatch.setenv("SLURM_SUBMIT_HOST", "login1")
-    way = f"{ssh} -J me@login1 -L 7447"
+    way = f"{ssh} -J me@login1 -L 127.0.0.1:7447"
     assert serve.tunnel("tcp/127.0.0.1:9000") == f"{way}:127.0.0.1:9000 me@node7"
     address = serve.private_address(Path("/tmp/vla-x"))
     assert serve.tunnel(address) == f"{way}:/tmp/vla-x/model me@node7"

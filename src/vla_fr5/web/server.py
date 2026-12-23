@@ -292,6 +292,8 @@ class Page:
 
 class Handler(BaseHTTPRequestHandler):
     page: Page
+    _shown = ""
+    """The key that the present request has shown."""
     protocol_version = "HTTP/1.1"
     server_version = "vla-fr5"
     timeout = STRANGER_S
@@ -319,9 +321,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self._meant_for_this_page():
             return False
         cookie = SimpleCookie(self.headers.get("Cookie", ""))
-        given = cookie.get(f"vla_fr5_{self._port()}")
-        if given is None or not same(given.value, self._door.key):
+        given, key = cookie.get(f"vla_fr5_{self._port()}"), self._door.key
+        if given is None or not same(given.value, key):
             return False
+        self._shown = key
         self.connection.settimeout(None)
         return True
 
@@ -338,9 +341,9 @@ class Handler(BaseHTTPRequestHandler):
         port = self._port()
         if not self._meant_for_this_page():
             return self._refuse()
-        if url.path == "/" and self._door.opens(query.get("key", "")):
+        if url.path == "/" and (key := self._door.opens(query.get("key", ""))):
             self.send_response(303)
-            cookie = f"vla_fr5_{port}={self._door.key}; HttpOnly; SameSite=Strict; Path=/"
+            cookie = f"vla_fr5_{port}={key}; HttpOnly; SameSite=Strict; Path=/"
             self.send_header("Set-Cookie", cookie)
             self.send_header("Location", "/")
             self.send_header("Content-Length", "0")
@@ -511,7 +514,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(b"retry: 300\n\n")
-        page, key = self.page, self._door.key
+        page, key = self.page, self._shown  # not the key of now: it may have changed since
         with page._lock:
             page.viewers += 1
         job, count, live, panel, sent = None, 0, -1, None, 0.0
@@ -573,14 +576,16 @@ class Server(ThreadingHTTPServer):
         so this one opens the page only a single time, and only at the beginning."""
         return f"http://127.0.0.1:{self.server_address[1]}/?key={self._once}"
 
-    def opens(self, key: str) -> bool:
+    def opens(self, key: str) -> str | None:
+        """The key for the cookie, or None. It is the one that was right at the moment of this
+        decision. Whoever asked for it later could get the new one, which is not for them."""
         with self._one_at_a_time:
             if not same(key, self._once):
-                return same(key, self.key)
+                return self.key if same(key, self.key) else None
             now = time.monotonic()
             if self._used is None and now - self._made < ONCE_S:
                 self._used = now
-                return True
+                return self.key
             if self._used is not None and now - self._used < ONCE_S:
                 # The browser of this person and somebody else: one of them was faster. Nobody knows
                 # which one, so the page is closed for both.
@@ -590,7 +595,7 @@ class Server(ThreadingHTTPServer):
                     "SOMEBODY ELSE ON THIS COMPUTER TRIED TO OPEN THIS PAGE. Nobody can use it any "
                     f"more. Open this new address, and tell nobody:\n\n  {self.address}\n"
                 )
-            return False
+            return None
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         logging.debug("a request failed", exc_info=True)
