@@ -144,7 +144,7 @@ def test_older_polyscope_does_not_know_its_model(monkeypatch):
 
     module = types.SimpleNamespace(DashboardClient=Dashboard)
     monkeypatch.setitem(sys.modules, "dashboard_client", module)
-    assert Ur3Leader("10.0.0.1").details() == "CB3, PolyScope 3.5.1"
+    assert Ur3Leader("127.0.0.1").details() == "CB3, PolyScope 3.5.1"  # and nobody listens there
 
 
 @pytest.mark.parametrize(

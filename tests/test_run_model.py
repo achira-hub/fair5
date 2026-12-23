@@ -207,6 +207,19 @@ def test_a_camera_that_stops_ends_the_trial(tmp_path, start, monkeypatch):
     assert code == 0 and "wrist camera" in results(tmp_path)[0]["ended"]
 
 
+@pytest.mark.parametrize("t", [99.8, 100.1, float("nan")])
+def test_a_picture_that_is_old_or_from_the_future_makes_the_model_blind(t):
+    from vla_fr5.run_model import _blind
+
+    s = np.zeros((), SNAPSHOT)
+    s["t"] = 99.999
+    picture = Frame(np.zeros((4, 4, 3), np.uint8), 99.95, 1)
+    assert _blind(100.0, s[()], {"wrist": picture}, 0.15, 0.0) == ""
+    assert "wrist" in _blind(100.0, s[()], {"wrist": replace(picture, t=t)}, 0.15, 0.0)
+    s["t"] = t
+    assert "control loop" in _blind(100.0, s[()], {"wrist": picture}, 0.15, 0.0)
+
+
 def test_a_dry_run_shows_the_model_the_real_pose_and_keeps_nothing(tmp_path, start):
     seen = []
 

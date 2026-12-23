@@ -21,9 +21,12 @@ from .interfaces import Array, DriverError, Model
 STATE = "observation.state"
 PICTURES = "observation.images."
 CONNECT_TIMEOUT_S = 8.0
+LONGEST_PREDICTION_S = 5.0
+"""pi0.5 and GR00T predict less than 2 s ahead."""
 NO_ANSWER = """No model answers at {address}. Look at these, in this order:
   1. The output of `./vla serve` on the GPU computer must say "Policy server ready".
-  2. The ssh command that it shows must still be running here, in a second terminal.
+  2. The ssh command that it shows must still be running here, in a second terminal. If it ended
+     by itself and says "cannot listen to port", an old one is still open. Close that one first.
 Details: {why}"""
 MODES = {"chunk": "chunk", "rtc": "rtc_guided"}
 
@@ -94,6 +97,12 @@ class LeRobotModel(Model):
         self._client = client = RemoteClient.connect(config)
         offered = client.capabilities
         self.horizon_s = offered.execution_steps * offered.action_interval
+        if not 0 < self.horizon_s <= LONGEST_PREDICTION_S:
+            # Pictures may be as old as a prediction is long, so this must not come from outside.
+            raise ValueError(
+                f"it says that it predicts {self.horizon_s:g} s ahead. More than "
+                f"{LONGEST_PREDICTION_S:g} s is not allowed"
+            )
         if self._robot is None:
             semantics = client.descriptor["semantics"]
         client.config = replace(

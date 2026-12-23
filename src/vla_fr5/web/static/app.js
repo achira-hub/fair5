@@ -24,7 +24,7 @@ function listen() {
 
 function receive(m) {
   if (m.test !== undefined) {
-    app.run = m.test && { test: m.test, log: [], results: new Map(), now: null, live: {}, pictures: {}, done: null };
+    app.run = m.test && { test: m.test, dry: m.dry, log: [], results: new Map(), now: null, live: {}, pictures: {}, done: null };
     if (app.run && route()[0] === "test" && route()[1] === m.test) show();
     refresh();
   }
@@ -196,7 +196,7 @@ function runView(t, run) {
   const ur3Key = h("span", { class: "key", style: { "--c": "var(--ur3)" } }, "UR3"), fr5Key = h("span", { class: "key", style: { "--c": "var(--fr5)" } }, "FR5");
   const ghost = h("span", { class: "key", hidden: true, style: { "--c": "var(--ur3)", "--o": 0.35 } }, "where the FR5 should be");
   const log = h("pre", {}), box = h("div", { class: "stage", hidden: true }, canvas, h("div", { class: "legend" }, ur3Key, fr5Key, ghost));
-  const dry = ["rehearsal", "dry_run"].includes(t.name) || t.locked;
+  const dry = ["rehearsal", "dry_run"].includes(t.name) || run.dry;
   const pedal = !app.state.practice && app.state.config.screen_pedal && dry
     ? h("div", { class: "row" }, holdButton({ id: "screen-pedal" }, "Hold: pedal for dry runs", "pedal"), h("span", { class: "quiet small" }, "It can never move the real FR5.")) : null;
   main.replaceChildren(

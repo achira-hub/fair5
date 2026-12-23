@@ -12,7 +12,7 @@ import numpy as np
 from .clocks import SleepWatch
 from .config import Config
 from .controller import FollowController, Output, Reason, State
-from .interfaces import Array, Follower, FollowerSample, Leader, LeaderSample
+from .interfaces import Follower, FollowerSample, Leader, LeaderSample
 from .kinematics import DEFAULT_GENERATION
 from .mapping import JointLimits
 
@@ -47,8 +47,6 @@ SNAPSHOT = np.dtype(
 )
 
 
-STILL_THERE_DEG = 0.5
-"""So far the FR5 may be from the first position. More than its readings tremble at rest."""
 TRY_AGAIN_S = 0.5
 """How often to repeat the way out of servo mode, if the FR5 did not confirm it."""
 LAST_TRIES_S = 4.0
@@ -86,7 +84,6 @@ class ControlLoop:
         self._period = config.motion.period_s
         self._miss_s = config.safety.deadline_miss_s
         self._hard_s = config.safety.deadline_hard_s
-        self._max_age_s = config.safety.follower_max_age_s
         self._slept = slept or SleepWatch().slept
         self._leader, self._follower = leader, follower
         self._read_hold, self._publish = read_hold, publish
@@ -205,8 +202,11 @@ class ControlLoop:
                 # Set first: if the call fails halfway, the robot may already be in servo mode.
                 self._in_servo = True
                 self._follower.servo_start(self._period)
-                if not self._stands_at(out.command_deg):
-                    return self._give_up(out, Reason.TRACKING)
+                # Entering servo mode can take long. Everything must still be as it was.
+                follower = self._follower.read()
+                problem = self.controller.problem_before_the_first_command(self._clock(), follower)
+                if problem is not Reason.NONE:
+                    return self._give_up(out, problem)
             elif self._clock() - now > self._hard_s:
                 # It hung after it had looked at the clock. This position is old, and the FR5 may
                 # stand somewhere else by now.
@@ -220,12 +220,6 @@ class ControlLoop:
         except Exception as e:
             self._note("sending to the follower failed", e)
             return self._give_up(out, Reason.FOLLOWER_ERROR)
-
-    def _stands_at(self, command_deg: Array) -> bool:
-        """Entering servo mode can take long. The FR5 must still be where the first position is."""
-        sample = self._follower.read()
-        fresh = self._clock() - sample.t <= self._max_age_s
-        return fresh and bool(np.max(np.abs(sample.q_deg - command_deg)) <= STILL_THERE_DEG)
 
     def _give_up(self, out: Output, reason: Reason) -> Output:
         self.controller.fail(reason)

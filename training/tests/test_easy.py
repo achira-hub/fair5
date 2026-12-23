@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -313,11 +314,14 @@ def test_the_tunnel_command_leads_through_the_login_computer(monkeypatch):
     monkeypatch.setattr("socket.gethostname", lambda: "gpubox")
     for name in ("SLURMD_NODENAME", "SLURM_SUBMIT_HOST"):
         monkeypatch.delenv(name, raising=False)
-    assert serve.tunnel("tcp/127.0.0.1:7447") == "ssh -N -L 7447:127.0.0.1:7447 me@gpubox"
+    ssh = "ssh -N -o ExitOnForwardFailure=yes"
+    assert serve.tunnel("tcp/127.0.0.1:7447") == f"{ssh} -L 7447:127.0.0.1:7447 me@gpubox"
     monkeypatch.setenv("SLURMD_NODENAME", "node7")
     monkeypatch.setenv("SLURM_SUBMIT_HOST", "login1")
-    wanted = "ssh -N -J me@login1 -L 7447:127.0.0.1:9000 me@node7"
-    assert serve.tunnel("tcp/127.0.0.1:9000") == wanted
+    way = f"{ssh} -J me@login1 -L 7447"
+    assert serve.tunnel("tcp/127.0.0.1:9000") == f"{way}:127.0.0.1:9000 me@node7"
+    address = serve.private_address(Path("/tmp/vla-x"))
+    assert serve.tunnel(address) == f"{way}:/tmp/vla-x/model me@node7"
 
 
 # --- the ./vla script -----------------------------------------------------------------------------
@@ -388,3 +392,47 @@ def test_the_script_says_what_is_wrong(script):
     shutil.rmtree(script.folder / ".venv")
     code, said = script.run("status")
     assert code == 1 and "./vla setup" in said
+
+
+def test_setup_and_download_take_only_fixed_versions(script):
+    """The names of versions on the internet can lead to other files later."""
+    home = script.folder
+    tools = {
+        home / "tools/uv": 'echo "uv $*" >>did; [ "$1" != venv ] || mkdir -p .venv',
+        home / ".venv/bin/hf": 'echo "hf $*" >>did',
+    }
+    for path, text in tools.items():
+        path.write_text(f"#!/usr/bin/env bash\n{text}\n")
+        path.chmod(0o755)
+    storage = home / "a new disk"
+    code, said = script.run("setup", "cu118", VLA_STORAGE=str(storage))
+    assert code == 0, said
+    did = (home / "did").read_text()
+    assert "--require-hashes -r server/requirements-cu118.txt" in did and storage.is_dir()
+    code, said = script.run("setup", "cu999", VLA_STORAGE=str(storage))
+    assert code == 1 and "Use cu126" in said
+
+    (home / "did").unlink()
+    code, said = script.run("download", VLA_STORAGE=str(storage))
+    assert code == 0, said
+    fetched = (home / "did").read_text().splitlines()
+    assert len(fetched) == 4
+    assert all(re.search(r"--revision [0-9a-f]{40}( |$)", line) for line in fetched)
+    for repository in status.TOKENIZERS.values():
+        note = storage / "cache/huggingface/hub" / f"models--{repository.replace('/', '--')}"
+        version = (note / "refs/main").read_text()  # so it is found by its name, without internet
+        assert any(f"{repository} --revision {version} " in line for line in fetched)
+
+
+@pytest.mark.parametrize("build", ["cu126", "cu118"])
+def test_the_gpu_computer_gets_the_versions_that_were_tested(build):
+    """If this fails: run server/pin.sh."""
+    home = Path(__file__).parents[1]
+    named = re.compile(r"^([a-z0-9-]+)==([^ ;+]+)", re.M | re.I)
+    there = dict(named.findall((home / f"server/requirements-{build}.txt").read_text()))
+    locked = re.findall(
+        r'^name = "([^"]+)"\nversion = "([^"]+)"', (home / "uv.lock").read_text(), re.M
+    )
+    same = {name for name, version in locked if there.get(name) == version}
+    other = {n for n in there if n not in same and not n.startswith(("nvidia-", "cuda-"))}
+    assert other <= {"torch", "torchvision", "torchcodec", "triton"} and len(same) > 90

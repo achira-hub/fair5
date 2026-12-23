@@ -40,6 +40,8 @@ class ReplayError(RuntimeError):
 class ReplayLeader(Leader):
     """Plays recorded FR5 commands in place of a UR3, but only while the FR5 follows."""
 
+    is_an_arm = False
+
     def __init__(
         self,
         q_deg: Array,

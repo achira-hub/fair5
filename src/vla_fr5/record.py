@@ -127,13 +127,15 @@ def run_record(
             stack.callback(failures.close)
             failures.open()
         keyboard = keys or stack.enter_context(Keyboard())
+        # Before the arms, because all of this is left in the reverse order. Closing the recorder
+        # waits until an episode is saved. Both arms must be at rest before that, not after it.
+        recorder = Recorder(config, store, failures, screen.say)
+        stack.callback(recorder.close)
         cameras = stack.enter_context(Cameras(drivers.make_cameras(config)))
         session = stack.enter_context(TeleopSession(config, enable_motion=True))
         for place in (store, failures):
             if place:
                 place.begin_session(session.control.details, session.gripper.has_sensor)
-        recorder = Recorder(config, store, failures, screen.say)
-        stack.callback(recorder.close)
 
         screen.say(f"Dataset: {folder}, {sum(store.saved.values())} episodes so far.")
         for task in config.tasks:

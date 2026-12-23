@@ -101,7 +101,31 @@ def test_after_a_break_a_new_reading_is_fresh_again(line):
     assert age(leader, line) < 0.002
     line.now += 0.008
     line.sent = 3.0  # the UR3 was restarted
+    with pytest.raises(DriverError, match="went back"):
+        leader.read()
+    line.now += 0.008
+    line.sent += 0.008
     assert age(leader, line) <= 0.0081
+
+
+def test_after_a_restart_a_silent_ur3_is_not_fresh(line):
+    leader = looking(line)
+    line.sent = 3.0
+    with pytest.raises(DriverError, match="went back"):
+        leader.read()
+    line.now += 0.2
+    assert age(leader, line) >= 0.2
+
+
+@pytest.mark.parametrize("wait", [0.008, 600])
+def test_a_reading_without_a_valid_time_is_never_fresh(line, wait):
+    """It would differ from the one before for ever, so also a frozen UR3 would look alive."""
+    leader = looking(line)
+    line.now += wait
+    line.sent = float("nan")
+    for _ in range(3):
+        with pytest.raises(DriverError, match="no valid time"):
+            leader.read()
 
 
 @pytest.mark.parametrize("closes", [False, True])

@@ -117,7 +117,7 @@ def test_other_settings_are_named(tmp_path):
     ]
     (b / RESULTS).write_text("".join(json.dumps(x) + "\n" for x in lines))
     text = report([a, b])
-    assert "the speed limit was not the same for both, so this is unfair" in text
+    assert "the speed limit changed between their trials, so this comparison is unfair" in text
     lines[0]["max_speed_deg_s"] = 10
     (b / RESULTS).write_text("".join(json.dumps(x) + "\n" for x in lines))
     assert "WARNING: the speed limit changed between these trials" in report([b])
@@ -228,6 +228,44 @@ def test_equal_models_seldom_get_a_winner(models, tasks):
         ]  # fmt: skip
         wrong += any("is better than" in text for text in compared(ranked(groups)))
     assert wrong / 300 < 0.07  # 5%, and room for the chance in 300 comparisons
+
+
+@pytest.mark.parametrize("share", [0.5, 0.8])
+def test_looking_again_and_again_does_not_make_a_winner(share):
+    """Nobody plans the number of trials. One looks, does five more, and stops at a winner."""
+    chance, wrong = np.random.default_rng(2), 0
+
+    def group(name, good):
+        rows = [{"success": bool(x), "task": "t", "model": name, "slower": 1} for x in good]
+        return Group(name, rows)
+
+    for _ in range(300):
+        a, b = chance.random((2, 60)) < share
+        wrong += any(
+            "is better than" in compared(ranked([group("a", a[:n]), group("b", b[:n])]))[0]
+            for n in range(10, 61, 5)
+        )
+    assert wrong / 300 < 0.05
+
+
+def test_an_unfair_comparison_names_no_winner(tmp_path):
+    good, bad = trials(tmp_path / "a", 30, 0), trials(tmp_path / "b", 0, 30)
+    assert "a is better than b" in report([good, bad])
+    rows = [json.loads(line) | {"slower": 2} for line in (bad / RESULTS).open()]
+    (bad / RESULTS).write_text("".join(json.dumps(row) + "\n" for row in rows))
+    text = report([good, bad])
+    assert "is better than" not in text and "succeeded more often" in text
+    assert "WARNING: they ran at different speeds" in text
+
+
+def test_models_without_a_common_task_have_no_order(tmp_path):
+    folders = [
+        trials(tmp_path / "a", 30, 0, tasks=("x",)), trials(tmp_path / "b", 0, 30, tasks=("y",)),
+        trials(tmp_path / "c", 0, 30, tasks=("x",)),
+    ]  # fmt: skip
+    text = report(folders)
+    assert "their order says nothing" in text and "a is better than c" in text
+    assert text.count("never tried the same task") == 2
 
 
 def test_the_exact_chance_is_fishers():

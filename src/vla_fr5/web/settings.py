@@ -66,6 +66,11 @@ def write(form: dict[str, Any], file: Path, calibration: Path | None) -> None:
     follower["ip"] = str(form["fr5_ip"]).strip() or None
     options = follower.setdefault("options", {})
     if path := str(form["sdk_path"]).strip():
+        if path != options.get("sdk_path") and not (Path(path) / "fairino/Robot.py").is_file():
+            raise ConfigError(
+                f"there is no FAIRINO SDK in {path}. Give `sim/fetch.sh VERSION` first, with the "
+                "firmware version of your FR5"
+            )
         options["sdk_path"] = path
     else:
         options.pop("sdk_path", None)
@@ -94,6 +99,7 @@ def write(form: dict[str, Any], file: Path, calibration: Path | None) -> None:
         raise
     if old:
         before.write_text(old, encoding="utf-8")
+        before.chmod(0o600)
     Path(new.name).replace(file)
 
 
@@ -106,23 +112,26 @@ def _table(form: dict[str, Any], data: dict[str, Any]) -> None:
     else:
         tip = [_or_none(x, "Tool tip") for x in form["tool_offset_mm"]]
         space["tool_offset_mm"] = [x or 0.0 for x in tip]
-    if str(form["min_tool_height_mm"] or "").strip() == "":
+    if form["min_tool_height_mm"] is None or not str(form["min_tool_height_mm"]).strip():
         if space.get("min_tool_height_mm") is not None:
             raise ConfigError("the lowest height of the tool cannot be removed here")
         return
     height = _number(form["min_tool_height_mm"], "Lowest height of the tool")
     before, low = space.get("min_tool_height_mm"), space.get("min_mm") or [-900.0, -900.0, 0.0]
     space["enabled"], space["min_tool_height_mm"] = True, height
-    if height >= low[2] or height == before:
+    # What this page wrote itself is 0, or the height if that lies below the base of the FR5.
+    from_here = "min_mm" not in space or low[2] == min(0.0, before or 0.0)
+    if height == before or (height >= low[2] and not from_here):
         return
-    if low[2] > max(0.0, before or 0.0):
+    if not from_here:
         # Somebody wrote this into the file by hand, and it protects more than the height did.
         raise ConfigError(
             f"your settings file keeps the tool above {low[2]:g} mm (workspace: min_mm), so "
             f"{height:g} mm would have no effect. If you really want it lower, change min_mm in "
             "the file first"
         )
-    space["min_mm"] = [low[0], low[1], height]
+    if "min_mm" in space or height < low[2]:
+        space["min_mm"] = [low[0], low[1], min(0.0, height)]
 
 
 def _cameras(form: list[dict[str, Any]], old: dict[str, Any]) -> dict[str, Any]:

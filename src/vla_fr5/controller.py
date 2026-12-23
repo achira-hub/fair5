@@ -36,6 +36,8 @@ from .trajectory import LowPass, MotionLimiter
 TOOL_SPEED_AIM = 0.93
 """The FR5 follows with at most this share of the tool's speed limit. The rest is for the small
 changes of speed along a curve, so that the limit itself is never passed."""
+STILL_THERE_DEG = 0.5
+"""So far the FR5 may be from the first command. More than its readings tremble at rest."""
 REST_INSIDE_DEG = 0.1
 REST_INSIDE_MM = 0.5
 """The FR5 comes to rest this far inside its limits. Its reading trembles a little, and exactly at a
@@ -173,8 +175,10 @@ class FollowController:
             if doubt is not Reason.NONE:
                 return self._abort(doubt, target)
             if lateness_s > self._motion.period_s:
-                # The FR5 got no position for a whole period, so it has stopped. Going on with the
-                # old speed would be a jerk, also when the pedal was released in the meantime.
+                # The FR5 got no position for a whole period, so it has braked by itself, even when
+                # only one command was 9 ms late. Both ways to go on give about the same jerk (see
+                # "late" in docs/SIMULATION.md). Beginning again from a standstill is the careful
+                # one: nobody knows how fast the arm still is, and the pedal may be released.
                 self._limiter.halt()
                 self._last_move = np.zeros(6)
             if self.state is State.FOLLOWING:
@@ -347,6 +351,17 @@ class FollowController:
             error = np.max(np.abs(self._command - follower.q_deg))
             if not (error <= self._safety.max_tracking_error_deg):
                 return Reason.TRACKING
+        return Reason.NONE
+
+    def problem_before_the_first_command(self, now: float, follower: FollowerSample) -> Reason:
+        """The FR5 has just entered servo mode. It must still stand where the first command is."""
+        problem = self._follower_problem(now, follower, moving=True)
+        if problem is not Reason.NONE:
+            return problem
+        if follower.queue_len > 0:  # this program has not sent any yet
+            return Reason.QUEUE
+        if not np.max(np.abs(follower.q_deg - self._command)) <= STILL_THERE_DEG:
+            return Reason.TRACKING
         return Reason.NONE
 
     def _deadlines_missed(self, now: float, lateness_s: float) -> bool:

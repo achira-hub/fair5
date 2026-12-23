@@ -16,7 +16,7 @@ You move a UR3 by hand, a FAIRINO FR5 copies its joint angles, and the demonstra
 | 4 | FR5 motion | **Locked in the program** until Phase 4 is approved. The one-joint mode is built and tested on both simulated controllers. Steps for the real robot are in [docs/FIRST_MOTION.md](docs/FIRST_MOTION.md) |
 | 5 | Cameras and `record` | Done and approved. Tested with stand-ins, video files and both simulated controllers, not yet with real cameras or robots. The driver for your gripper is still missing, because its model is not known |
 | 6 | `validate` and `replay` | Done and approved. Tested the same way. `replay` on the real FR5 is locked together with phase 4 |
-| Page in the browser | `web`: settings, tests of all hardware and of safety, recording, looking at recordings, repeating them, trained models | Done and approved. Tested with the practice arms, and its most important motion tests on FAIRINO's simulated controller, not yet with real hardware. Everything that moves the real FR5 is locked together with phase 4. All software of the robot computer was reviewed for safety, see [docs/REVIEW.md](docs/REVIEW.md) |
+| Page in the browser | `web`: settings, tests of all hardware and of safety, recording, looking at recordings, repeating them, trained models | Done and approved. Tested with the practice arms, and its most important motion tests on FAIRINO's simulated controller, not yet with real hardware. Everything that moves the real FR5 is locked together with phase 4. All software of the robot computer was reviewed for safety, see [docs/REVIEW.md](docs/REVIEW.md), [the second](docs/REVIEW_2.md) and [the third review](docs/REVIEW_3.md) |
 | Trained models | `run` and `check-model` | Done and approved. Tested with small untrained versions of pi0.5 and GR00T and on the simulated FR5 controllers, not yet with a trained model or an A100. On the real FR5 it is locked together with phase 4. See [docs/INFERENCE.md](docs/INFERENCE.md) |
 
 On the real robots, phase 3 comes next. Fine-tuning pi0.5 and GR00T is a separate part with its own phases, see [training/README.md](training/README.md).
@@ -84,7 +84,7 @@ If the folder is new, the dataset is created. If it exists, the new episodes are
 2. Press **Space**, then press hold-to-run. Recording starts when the FR5 starts to follow.
 3. Do the task. Release hold-to-run or press **Space** to end the episode.
 4. Give your verdict: **y** saves it, **n** marks a failure, **d** discards it and repeats the same instruction.
-5. **q** quits, and so does Ctrl+C. Everything saved before stays saved.
+5. **q** quits, and so does Ctrl+C. Both arms stop first. Then the program waits until the last episode is saved. Everything saved before stays saved.
 
 The instructions come from `tasks` in your settings. They appear in random order, and each gets equally many episodes. Saving runs in the background and takes about half as long as the episode did.
 
@@ -159,7 +159,7 @@ uv run vla-fr5 run --mock results/practice
 
 With `--recording DATASET`, the screen shows where the recorded episodes begin and which joint to turn, and the words of your tasks are checked. Use a new results folder for each model.
 
-The instructions come from `tasks`. They must be the ones from the recordings, word for word. Each gets equally many trials, in random order. The success rate is shown with its 95% range: 8 of 10 can mean anything from 49% to 94%, so compare two models only after many trials.
+The instructions come from `tasks`. They must be the ones from the recordings, word for word. Each gets equally many trials, in random order. The success rate is shown with its 95% range: 8 of 10 can mean anything from 49% to 94%, so compare two models only after many trials. A winner is named only if equal models would differ that much in at most 1 of 100 cases. This is strict on purpose: whoever looks after every trial would otherwise find a winner that is none. In an unfair comparison, no winner is named.
 
 A trial that you do not count is still kept, and its number is shown. `results` compares two models task by task, so a model gains nothing if an easy task was tried more often. It warns if the speed or another setting was not the same.
 
@@ -274,6 +274,8 @@ class MyTrigger(Axis):
     def close(self): ...
 ```
 
+A driver for another arm also needs `version()`, which returns its model and the version of its software. Without it, the program cannot see whether the arm is the one that was tested, and refuses all motion.
+
 Any input works with any gripper. An open/close gripper with an analogue input switches at 0.4 and 0.6, so it does not flicker. The dataset always stores the gripper as a number from 0 to 1.
 
 ## How it keeps the FR5 safe
@@ -288,7 +290,8 @@ Any input works with any gripper. An open/close gripper with an analogue input s
 - Every earlier test on the page was passed with the settings in use now, for the joints that will move, and at this speed. The first test at a new speed may be at most twice as fast as the last one that was passed.
 - Every way to stop was tried while joint 6 moved. Only then may another joint move.
 - The pedal, the unplugged pedal and both emergency stops were tested today. For a recording or a trial, the cameras too.
-- The robots, their firmware and this computer are still the ones that were tested.
+- The robots, their firmware and this computer are still the ones that were tested. The control process asks them again after it has connected, before the UR3 becomes loose. A repeated recording, a model and some tests move the FR5 without the UR3, so then only the FR5 is asked. The program cannot tell two robots of the same model and firmware apart.
+- Other users of this computer cannot change your settings, the calibration, the list of passed tests or the FAIRINO SDK. Otherwise the message gives you the command that repairs it.
 - A trained model passed the test of its answers and a dry run. This counts only for this one model.
 - You have confirmed the checklist. The tests are looked at again after that, in case it was open for long.
 
@@ -309,7 +312,7 @@ Any input works with any gripper. An open/close gripper with an analogue input s
 | Pedal released, Ctrl+C or Ctrl+Z, stop button, terminal or program closed | Slows down, holds, leaves servo mode |
 | UR3 more than 15 degrees ahead of the FR5 | Same. Line the arms up and press again |
 | Tool reaches the workspace edge or its lowest height | Same |
-| The page that started the test is closed, frozen, or loses the program. A second tab does not count | Same, after about 2 seconds |
+| The tab of the browser in which you last pressed something is closed, frozen, or loses the program. Other open tabs do not count | Same, after about 2 seconds |
 | The program behind the page hangs | Same, after about 2 seconds |
 | A test on the page hangs after **Stop the test** | Same, after 3 seconds |
 | UR3 data older than 50 ms, UR3 stopped or no longer in hand-guiding, missed deadlines, pedal unplugged or silent for 0.1 s | Same, and stays stopped |

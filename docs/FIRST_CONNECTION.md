@@ -82,7 +82,7 @@ The page always names the next one. Each test says what it needs, and ends with 
 | Rehearsal without motion | Hold the UR3 and steer as you will later. Move all six joints | Everything that goes wrong only while moving. The FR5 gets no command. A faint arm shows where it would be |
 
 - **Only a pedal with a cable.** When a pedal by radio dies while you press it, this computer goes on seeing "pressed". The program cannot notice that.
-- **Keep the page open that you started a test on.** If you close it, the test stops, even if the page is open in a second tab.
+- **Keep the tab open in which you pressed the last button.** If you close it, the test stops, even if the page is open in another tab. If you press a button of the test in another tab, from then on that one counts.
 - **No pedal yet?** In the rehearsal, the page shows a button to hold instead. This button can never move the real FR5. "Stops and cables" needs the real pedal.
 - **No cameras or gripper yet?** Leave them for later. The page shows them as stand-ins, and never as tested.
 - **Nothing happened when you pressed a stop or pulled a cable?** Press **I did it, and nothing happened here**. The test then fails, and that is right: a stop that the program does not notice is dangerous.
@@ -90,7 +90,7 @@ The page always names the next one. Each test says what it needs, and ends with 
 - **Something failed?** The result says what to look at. Correct it and press **Do it again**.
 - **A small clock beside a test** means that a setting has changed since then, so the test must be done again.
 
-For most joints, sign +1 and offset 0 are expected in the calibration. For any other result, the program asks you to look at that joint again before it saves.
+For most joints, sign +1 and offset 0 are expected in the calibration. For any other result, the program asks you to look at that joint again. It saves only after the third pose has confirmed the first two. If that fails, the calibration from before stays.
 
 **You exchanged something later?** A robot, gripper, tool, pedal or cable, or you moved a base? Enter it on the **Settings** page under **You have exchanged something**. Every test is then open again. The program notices another robot model, firmware or computer by itself, but not another robot of the same kind.
 

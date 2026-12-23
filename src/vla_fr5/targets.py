@@ -24,6 +24,8 @@ class TargetLeader(Leader):
     as when a UR3 falls silent.
     """
 
+    is_an_arm = False
+
     def __init__(
         self, record: SharedRecord, period_s: float, clock: Callable[[], float] = time.monotonic
     ) -> None:

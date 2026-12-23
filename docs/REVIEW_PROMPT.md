@@ -60,11 +60,11 @@ A person moves a small arm by hand (Universal Robots UR3, CB3 controller). A sec
 
 ## How to work
 
-**Step 1. Your own view first.** Read the code before you read `docs/REVIEW.md` and `docs/REVIEW_2.md`. They are lists of earlier reviews, and would lead your eyes to places that others have already looked at. Follow each path from the entry of the program to the command that reaches the robot, and back.
+**Step 1. Your own view first.** Read the code before you read `docs/REVIEW.md`, `docs/REVIEW_2.md` and `docs/REVIEW_3.md`. They are lists of earlier reviews, and would lead your eyes to places that others have already looked at. Follow each path from the entry of the program to the command that reaches the robot, and back.
 
 **Step 2. Try to break it.** For each suspicion, write a small experiment in the copy. A passing test suite is no proof: ask what the tests do not try, and whether they take the same path as the real program.
 
-**Step 3. Doubt the earlier reviews.** Now read both lists. They say that everything is fixed. An earlier list said the same, and ten of its fixes did not hold. Choose at least 15 of the claims, the most dangerous first, and test each one yourself through the real path of the program. Report every claim that does not hold.
+**Step 3. Doubt the earlier reviews.** Now read all three lists. They say that everything is fixed. The first list said the same, and ten of its fixes did not hold. One of the second list did not hold either. Choose at least 15 of the claims, the most dangerous first, and test each one yourself through the real path of the program. Report every claim that does not hold.
 
 **Step 4. Doubt yourself.** Before you report something, look for the code that already prevents it. Remove what you cannot support.
 

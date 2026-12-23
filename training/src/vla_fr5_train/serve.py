@@ -9,7 +9,9 @@ from __future__ import annotations
 import getpass
 import json
 import os
+import shlex
 import socket
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -21,6 +23,8 @@ NOTE = "vla_fr5.json"
 """Saved in every checkpoint: what the robot must be like for this model."""
 NAME = "fr5"
 CAMERA = "observation.images."
+PRIVATE = "unixsock-stream/"
+"""How Zenoh names an address that is a file."""
 
 
 def describe_robot(dataset: Path) -> dict[str, Any]:
@@ -119,13 +123,26 @@ def leave_out_empty_cameras() -> None:
     PI05Policy.validate_chunk_input_features = check
 
 
+def private_address(folder: Path) -> str:
+    """A file instead of a port. Every user of this computer can reach a port, and could use the
+    model, or take its place before it starts. `folder` belongs to you alone, so only you can, and
+    SSH checks that it is you."""
+    return f"{PRIVATE}{folder / 'model'}"
+
+
 def tunnel(address: str) -> str:
-    """The command for the robot computer. Under Slurm, the way leads through the login computer."""
-    port = address.rpartition(":")[2]
+    """The command for the robot computer. Under Slurm, the way leads through the login computer.
+
+    It ends at once if another program has the port there already. Otherwise it would seem to work,
+    and the robot would talk to that other program."""
+    if address.startswith(PRIVATE):
+        there = shlex.quote(address.removeprefix(PRIVATE))
+    else:
+        there = f"127.0.0.1:{address.rpartition(':')[2]}"
     me, here = getpass.getuser(), os.environ.get("SLURMD_NODENAME") or socket.gethostname()
     login = os.environ.get("SLURM_SUBMIT_HOST")
     through = f"-J {me}@{login} " if login and login != here else ""
-    return f"ssh -N {through}-L 7447:127.0.0.1:{port} {me}@{here}"
+    return f"ssh -N -o ExitOnForwardFailure=yes {through}-L 7447:{there} {me}@{here}"
 
 
 def warn_if_useless(checkpoint: Path) -> None:
@@ -152,13 +169,18 @@ def check_base(checkpoint: Path) -> None:
 
 def serve(
     checkpoint: Path,
-    address: str = "tcp/127.0.0.1:7447",
+    address: str | None = None,
     device: str = "cuda",
     rtc: bool = False,
     dataset: Path | None = None,
     name: str = NAME,
 ) -> int:
-    """Runs until Ctrl+C, or until the job ends."""
+    """Runs until Ctrl+C, or until the job ends. Without `address`, only you can reach it."""
+    if address is None:
+        # Only its owner may look into a folder that is made like this.
+        with tempfile.TemporaryDirectory(prefix="vla-") as folder:
+            address = private_address(Path(folder))
+            return serve(checkpoint, address, device, rtc, dataset, name)
     robot = read_note(checkpoint, dataset)
     check_base(checkpoint)
     warn_if_useless(checkpoint)
@@ -172,7 +194,8 @@ def serve(
         f"Loading {checkpoint}. Wait for the line 'Policy server ready'.",
         flush=True,
     )
-    if "127.0.0.1" in address or "localhost" in address:
+    alone = address.startswith(PRIVATE)
+    if alone or "127.0.0.1" in address or "localhost" in address:
         print(
             "Then open a tunnel on the robot computer, and leave it open:\n\n"
             f"  {tunnel(address)}\n\n"
@@ -181,9 +204,11 @@ def serve(
             "There, open the test Answers of the model.",
             flush=True,
         )
-    else:
+    if not alone:
+        here = "127.0.0.1" in address or "localhost" in address
         print(
-            "WARNING: anyone who can reach this address can use this server. It has no password.",
+            f"WARNING: every user of {'this computer' if here else 'the network'} can use this "
+            "server. It has no password.",
             flush=True,
         )
     run_server(server_config(checkpoint, robot, address, device, rtc, name))

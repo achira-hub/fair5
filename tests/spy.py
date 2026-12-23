@@ -16,6 +16,8 @@ from vla_fr5.mocks import (
     MockModel,
 )
 
+VERSION = "a made-up robot, version 1"
+
 
 def _note(log: str, text: str) -> None:
     with open(log, "a") as f:
@@ -28,6 +30,9 @@ class SpyLeader(MockLeader):
     def __init__(self, ip=None, stops_after_s=None, **options) -> None:
         super().__init__(ip, **options)
         self.stops_after_s = stops_after_s
+
+    def version(self) -> str:
+        return VERSION
 
     def read(self):
         if self.stops_after_s and self.clock() - self._t0 > self.stops_after_s:
@@ -59,6 +64,9 @@ class SpyFollower(MockFollower):
         super().__init__()
         self.read_error = DriverError("no status") if read_fails else None
         self.log, self.fail_after_s, self.crash_after_s = log, fail_after_s, crash_after_s
+
+    def version(self) -> str:
+        return VERSION
 
     def connect(self) -> None:
         super().connect()

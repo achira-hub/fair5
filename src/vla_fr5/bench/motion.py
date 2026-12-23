@@ -517,13 +517,18 @@ def stopping(b: Bench, talk: Talk) -> Verdict:
         "Slowest stop", "ok" if slowest <= expected else "fail",
         f"{slowest * 1000:.0f} ms. Expected at most {expected * 1000:.0f} ms at this speed",
     )  # fmt: skip
-    text = f"J{joint} up to {m.max_speed_deg_s:g} deg/s"
-    if top < REACHED * m.max_speed_deg_s:
-        text += f". Here it reaches only {top:.3g}, because the tool is at its own limit then"
+    # Not the whole limit if the tool was at its own limit before. Near the base, this joint may
+    # turn faster than here, and the way to a standstill is longer then.
+    counts = m.max_speed_deg_s * min(1.0, top / m.max_speed_deg_s / REACHED)
+    text = f"J{joint} up to {counts:.3g} deg/s"
+    if counts < m.max_speed_deg_s:
+        near = 0.9 * m.max_tool_speed_mm_s / np.radians(REACHED * m.max_speed_deg_s)
+        text += (
+            f", because the tool was at its own limit then. For {m.max_speed_deg_s:g} deg/s, bend "
+            f"the arm until the tool is within {near:.0f} mm of the axis of J{joint}, and repeat"
+        )
     talk.result("Counts for", "ok", text)
-    result_ = talk.verdict(
-        stops=[vars(x) for x in stops_], tested={joint: m.max_speed_deg_s}
-    )  # fmt: skip
+    result_ = talk.verdict(stops=[vars(x) for x in stops_], tested={joint: counts})
     if result_.status != "fail" and len(stops_) < wanted:
         return Verdict("skip", f"Only {len(stops_)} of {wanted} stops measured.", result_.data)
     return result_

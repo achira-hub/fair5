@@ -2,11 +2,13 @@
 
 import multiprocessing as mp
 import os
+import re
 import signal
 import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -16,8 +18,9 @@ import yaml
 from vla_fr5.config import load_config
 from vla_fr5.controller import Reason, State
 from vla_fr5.drivers import with_mocks
-from vla_fr5.interfaces import DriverError
+from vla_fr5.interfaces import ButtonSample, DriverError
 from vla_fr5.mocks import MockButton, MockGripper
+from vla_fr5.pedal import read_pedal
 from vla_fr5.process import ControlProcess, HoldInput
 from vla_fr5.session import GripperControl, TeleopSession
 from vla_fr5.shared import SharedRecord
@@ -157,6 +160,41 @@ def order(events, *names):
     assert positions == sorted(positions), events
 
 
+@pytest.mark.parametrize("robot", ["UR3", "FR5", None])
+def test_another_robot_than_the_tested_one_never_moves(spy, monkeypatch, robot):
+    """It was exchanged after the tests of today, or nothing is known about the tested ones."""
+    from vla_fr5 import gate
+
+    tested = {name: v + (".1" if name == robot else "") for name, v in gate.tested_robots().items()}
+    monkeypatch.setattr(gate, "tested_robots", lambda: tested if robot else {})
+    file, events = spy()
+    with pytest.raises(DriverError, match=f"this {robot or 'UR3'} is not the one that was tested"):
+        TeleopSession(load_config(file), enable_motion=True).__enter__()
+    assert "freedrive_start" not in events() and "servo_start" not in events()
+    with TeleopSession(load_config(file), enable_motion=False):
+        pass  # nothing real can move
+
+
+def test_a_movement_of_the_program_needs_no_ur3(spy, monkeypatch):
+    """Most tests of the page and `replay` move the FR5 without one. The FR5 is still compared."""
+    from vla_fr5 import gate
+
+    file, events = spy()
+    config = load_config(file)
+    played = {"q_deg": [[0.0, -90, 90, -90, -90, 0]] * 60, "fps": 30, "speed": 1.0}
+    leader = replace(
+        config.leader, driver="vla_fr5.replay:ReplayLeader", freedrive_driver="mock", options=played
+    )
+    config = replace(config, leader=leader)
+    tested = gate.tested_robots()
+    monkeypatch.setattr(gate, "tested_robots", lambda: {"FR5": tested["FR5"]})
+    with TeleopSession(config, enable_motion=True):
+        assert wait_for(lambda: "servo_send" in events())
+    monkeypatch.setattr(gate, "tested_robots", lambda: {"FR5": "another one"})
+    with pytest.raises(DriverError, match="this FR5 is not the one that was tested"):
+        TeleopSession(config, enable_motion=True).__enter__()
+
+
 def test_clean_end_order(spy):
     file, events = spy()
     with TeleopSession(load_config(file), enable_motion=True) as session:
@@ -194,8 +232,10 @@ def test_dry_run_session_sends_nothing(spy):
 
 WITHOUT_THE_GATE = """
 import sys
-from vla_fr5 import cli
+from spy import VERSION
+from vla_fr5 import cli, gate
 cli.open_gate = cli.ask_first = cli.drivers.check_motion_lock = lambda *_: None  # see test_gate
+gate.tested_robots = lambda: {"UR3": VERSION, "FR5": VERSION}
 sys.exit(cli.main(sys.argv[1:]))"""
 
 
@@ -458,6 +498,68 @@ def test_the_gripper_keeps_still_until_its_input_is_used(
     control.update(at_rest)
     control.update(use)
     assert gripper.commands and control.known
+
+
+@pytest.mark.parametrize(
+    ("behaviour", "values", "commands"),
+    [
+        ("toggle", (1.0, 1.0, 0.0, 0.0), []),  # held since before the start, then released
+        ("toggle", (1.0, 0.0, 1.0), [0.0]),
+        ("proportional", (0.5, 0.56, 0.44, 0.59), []),  # between "close" and "open"
+        ("proportional", (0.5, 0.56, 0.61), [1.0]),
+    ],
+)
+def test_a_gripper_without_a_sensor_never_drops_what_it_holds(behaviour, values, commands):
+    """The program does not know that it is closed. Its guess must not become a command."""
+    gripper = MockGripper(has_sensor=False)
+    control = GripperControl(gripper, behaviour)
+    for value in values:
+        control.update(value)
+    assert gripper.commands == commands and control.known is bool(commands)
+
+
+@pytest.mark.parametrize("value", [None, "text", float("nan")])
+def test_a_pedal_with_a_time_that_is_no_number_is_a_driver_error(value):
+    button = MockButton()
+    button.read = lambda: ButtonSample(True, value)  # type: ignore[method-assign, arg-type]
+    with pytest.raises(DriverError, match="the pedal"):
+        read_pedal(button)
+    button.read = lambda: None  # type: ignore[method-assign, assignment, return-value]
+    with pytest.raises(DriverError, match="the pedal does not answer"):
+        read_pedal(button)
+
+
+@pytest.mark.parametrize(
+    ("fault", "text"),
+    [("freeze_after_s", "no sign of life"), ("wrong_clock_after_s", r"time\.monotonic")],
+)
+def test_a_gripper_button_is_trusted_no_more_than_the_pedal(spy, fault, text):
+    """It goes silent while it is pressed. The gripper keeps what it has, and the session ends."""
+    file, events = spy()
+    options = {"held_s": [[0.3, 1e9]], fault: 0.6}
+    config = load_config(file)
+    button = replace(config.inputs.gripper, driver="spy:SpyButton", options=options)
+    config = replace(config, inputs=replace(config.inputs, gripper=button))
+    with TeleopSession(config, enable_motion=True) as session:
+        assert wait_for(lambda: session.problem() is not None, 5)
+        assert re.search(f"gripper button.*{text}", session.problem())
+    assert [e for e in events() if e.startswith("gripper")] == ["gripper 0"]
+
+
+def test_a_gripper_button_that_hiccups_changes_nothing(monkeypatch):
+    """Its last sign of life is old, but not old enough for a broken one."""
+    config = with_mocks(load_config())
+    gripper, button = MockGripper(), MockButton()
+    monkeypatch.setattr("vla_fr5.drivers.make_gripper", lambda *_: gripper)
+    monkeypatch.setattr("vla_fr5.drivers.make_gripper_input", lambda *_: button)
+    with TeleopSession(config, enable_motion=False) as session:
+        time.sleep(0.1)
+        button.clock = lambda: time.monotonic() - 0.4
+        button.down = True
+        time.sleep(0.2)
+        assert gripper.commands == [] and session.problem() is None
+        button.clock = time.monotonic
+        assert wait_for(lambda: gripper.commands, 1)
 
 
 def test_a_model_or_a_recording_moves_the_gripper_at_once():

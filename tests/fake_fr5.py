@@ -13,6 +13,10 @@ from pathlib import Path
 from socketserver import ThreadingMixIn
 from xmlrpc.server import SimpleXMLRPCRequestHandler, SimpleXMLRPCServer
 
+import numpy as np
+
+from vla_fr5.kinematics import flange_pose
+
 SDK = Path(__file__).parents[1] / "third_party/fairino_sdk_3.8.3/linux"
 LIMITS = [-175, 175, -265, 85, -160, 160, -265, 85, -175, 175, -175, 175]
 
@@ -34,6 +38,7 @@ class FakeFr5:
             sys.path.insert(0, str(SDK))
         self._layout = importlib.import_module("fairino.Robot").RobotStatePkg
         self.firmware = firmware
+        self.generation = "V6.0"
         self.fields: dict[str, object] = {}
         self.repeat = False
         """Send the same packet again and again, as a controller that hangs might do."""
@@ -62,6 +67,9 @@ class FakeFr5:
             "GetJointSoftLimitDeg": [0, *LIMITS],
             "GetTargetPayload": [0, 0.5],
         }
+        if name == "GetForwardKin":
+            place = flange_pose(np.array(args[0], float), self.generation)[:3, 3]
+            known[name] = [0, *(float(x) for x in place), 0.0, 0.0, 0.0]
         answer = self.answers.get(name, known.get(name, 0))
         if isinstance(answer, Exception):
             raise answer

@@ -71,7 +71,7 @@ class Desk:
         pictures = {}
         for name, c in self.config.cameras.items():
             index = int(self.now * self.camera_fps[name] + 1e-6)
-            taken = index / self.camera_fps[name] - self.camera_age[name]
+            taken = min(self.now, index / self.camera_fps[name]) - self.camera_age[name]
             pictures[name] = Frame(np.zeros((c.height, c.width, 3), np.uint8), taken, index)
         return Moment(self.now, s[()], pictures, 0.25, 0.75)
 
@@ -277,6 +277,25 @@ def test_closing_waits_for_the_save_and_drops_an_episode_without_a_verdict(desk)
     other.record()
     other.recorder.close()
     assert not other.store.episodes and not other.store.steps
+
+
+def test_without_a_sensor_an_episode_begins_with_what_the_gripper_was_told_before_it(desk):
+    """Not with what it was told at the end of the last episode, nor with a guess."""
+    moment, told = desk.moment, [0.0]
+    desk.moment = lambda: replace(
+        moment(), gripper_state=told[0], gripper_command=told[0], gripper_measured=False
+    )
+    for closed in (True, False, True):
+        told[0] = 0.0 if closed else 1.0
+        desk.release()
+        desk.steps(0.2)  # the operator uses the gripper, and nothing is recorded
+        desk.record(2.0)
+        desk.release()
+        desk.step()
+        states = {float(f["observation.state"][6]) for f in desk.store.frames}
+        assert states == {told[0]}
+        desk.step(YES)
+        desk.finish_saving()
 
 
 def test_without_a_sensor_the_command_is_never_its_own_state(desk, monkeypatch):

@@ -65,7 +65,7 @@ def _check_answers(ip: str) -> None:
 def _payload_kg(ip: str) -> float:
     from rtde_receive import RTDEReceiveInterface
 
-    rx = RTDEReceiveInterface(ip, STATUS_HZ, ["timestamp", "payload"])
+    rx = _connect(ip, lambda: RTDEReceiveInterface(ip, STATUS_HZ, ["timestamp", "payload"]))
     try:
         return rx.getPayload()
     finally:
@@ -108,20 +108,29 @@ class Ur3Leader(Leader):
         finally:
             dashboard.disconnect()
 
+    def _robot_time(self) -> float:
+        stamp = self._rx.getTimestamp()
+        if not np.isfinite(stamp):  # it differs from itself, so it would always look new
+            raise DriverError("the UR3 gives no valid time with its readings")
+        return stamp
+
     def read(self) -> LeaderSample:
         if self._rx is None or not self._rx.isConnected():
             raise DriverError("the UR3 connection was lost")
         # The robot's own clock comes first. If a new reading arrives between the two calls, the
         # angles are then newer than their time says, never older.
-        stamp = self._rx.getTimestamp()
+        stamp = self._robot_time()
         now = time.monotonic()
+        if stamp < self._stamp:
+            self._stamp, self._looked = stamp, now
+            raise DriverError("the clock of the UR3 went back. Was its controller restarted?")
         if now - self._looked > LONG_AGO_S:
             # Nobody has looked for so long that the two clocks may have drifted apart. Only the
             # next packet shows whether the UR3 still sends.
             before, end, self._t = stamp, now + NEXT_PACKET_S, self._looked
             while stamp == before and now < end:
                 time.sleep(0.001)
-                stamp, now = self._rx.getTimestamp(), time.monotonic()
+                stamp, now = self._robot_time(), time.monotonic()
             if stamp != before:
                 self._t = now
         elif stamp != self._stamp:

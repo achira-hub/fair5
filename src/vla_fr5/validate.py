@@ -126,6 +126,8 @@ def _check_cameras(e: Episode, result: Result) -> None:
         result.dropped[camera] = dropped
         if (oldest := e.ages_s[camera].max()) > allowed:
             result.errors.append(f"the {camera} camera was silent for {oldest:.2f} s")
+        elif e.ages_s[camera].min() < 0:
+            result.errors.append(f"the times of the {camera} camera lie in the future")
         elif dropped > DROPPED * len(taken):
             result.warnings.append(f"the {camera} camera dropped {dropped} pictures")
 

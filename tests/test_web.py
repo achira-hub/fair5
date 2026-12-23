@@ -4,7 +4,9 @@ import copy
 import http.client
 import json
 import os
+import select
 import signal
+import socket
 import threading
 import time
 from datetime import datetime
@@ -147,6 +149,101 @@ def test_only_the_address_from_the_terminal_opens_the_page(browser):
     assert page.status == 200 and b"Robot bench" in page.data
     assert "default-src 'self'" in page.headers["Content-Security-Policy"]
     assert browser.server.server_address[0] == "127.0.0.1"  # no other computer
+
+
+def raw(browser, text: str) -> str:
+    """The first line of the answer to a request that no browser would send."""
+    with socket.create_connection(("127.0.0.1", browser.port), 3) as s:
+        s.sendall(text.replace("\n", "\r\n").encode())
+        return s.recv(999).decode().split("\r\n")[0]
+
+
+@pytest.mark.parametrize(
+    "length", ["Content-Length: -1", "Content-Length: x", "Content-Length: 2000000",
+               "Content-Length: \u0662", "Transfer-Encoding: chunked"]
+)  # fmt: skip
+def test_a_request_with_a_wrong_length_is_refused_at_once(browser, length):
+    text = (
+        f"POST /api/alive HTTP/1.1\nHost: 127.0.0.1:{browser.port}\nCookie: {browser.cookie}\n"
+        f"Content-Type: application/json\n{length}\n\n{{}}"
+    )
+    assert " 403 " in raw(browser, text)
+    assert " 200 " in raw(browser, text.replace(length, "Content-Length: 2"))
+
+
+def test_the_key_opens_nothing_under_another_name(browser):
+    for key in (browser.server.key, browser.server._once):
+        assert " 403 " in raw(browser, f"GET /?key={key} HTTP/1.1\nHost: evil.example\n\n")
+    assert browser.server._used is None
+
+
+def test_a_stranger_who_says_nothing_is_sent_away(browser, monkeypatch):
+    monkeypatch.setattr(web.Handler, "timeout", 0.3)
+    host = f"Host: 127.0.0.1:{browser.port}\r\n"
+    with socket.create_connection(("127.0.0.1", browser.port), 3) as stranger:
+        stranger.sendall(b"GET / HT")
+        assert stranger.recv(99) == b""
+    with socket.create_connection(("127.0.0.1", browser.port), 3) as page:
+        # A page that was let in may wait as long as it likes. Its press on Stop must arrive.
+        ask = f"GET /style.css HTTP/1.1\r\n{host}Cookie: {browser.cookie}\r\n\r\n".encode()
+        page.sendall(ask)
+        time.sleep(0.8)
+        while page.recv(1 << 20, socket.MSG_DONTWAIT) and select.select([page], [], [], 0.1)[0]:
+            pass
+        page.sendall(ask)
+        assert b" 200 " in page.recv(99)
+
+
+def test_the_key_that_starts_the_browser_works_once_and_a_thief_is_noticed(browser, monkeypatch):
+    """Other users can see how the browser was started, and could be faster than it."""
+    server, warned = browser.server, []
+    server._warn = warned.append
+    once, before = server._once, server.key
+    assert browser.get(f"/?key={once}", Cookie="").status == 303
+    assert browser.get("/").status == 200 and not warned
+    assert browser.get(f"/?key={once}", Cookie="").status == 403
+    assert server.key != before and server.key in warned[0]
+    assert browser.get("/").status == 403  # whoever was first is outside again
+    assert browser.get(f"/?key={server.key}", Cookie="").status == 303
+    assert browser.get(f"/?key={once}", Cookie="").status == 403 and len(warned) == 1
+
+
+def test_the_key_that_starts_the_browser_is_only_for_the_beginning(browser, monkeypatch):
+    server = browser.server
+    server._made -= web.ONCE_S + 1
+    assert browser.get(f"/?key={server._once}", Cookie="").status == 403
+    server._made, server._used = time.monotonic(), time.monotonic() - web.ONCE_S - 1
+    key = server.key
+    assert browser.get(f"/?key={server._once}", Cookie="").status == 403
+    assert server.key == key  # an old address in the history of the browser harms nobody
+
+
+def test_nothing_changes_under_a_test_that_is_starting(browser, monkeypatch):
+    page, inside, go_on = browser.page, threading.Event(), threading.Event()
+
+    def slow(*args):
+        inside.set()
+        go_on.wait(5)
+        page.job = SimpleNamespace(name="computer", running=True)
+
+    monkeypatch.setattr(page, "_start", slow)
+    monkeypatch.setattr(page, "_look_once", lambda: None)
+    starting = threading.Thread(target=page.start, args=("computer", {}))
+    starting.start()
+    inside.wait(5)
+    answers = []
+    change = threading.Thread(
+        target=lambda: answers.append(browser.post("/api/exchanged", {"what": "a new gripper"}))
+    )
+    change.start()
+    time.sleep(0.2)
+    assert not answers  # it waits until the test has started, or has been refused
+    go_on.set()
+    starting.join(5)
+    change.join(5)
+    assert answers[0][0] == 400 and "a test is running" in answers[0][1]["error"]
+    assert not page.history.lines()
+    page.job = None
 
 
 def test_another_web_page_cannot_start_anything(browser):
@@ -292,6 +389,21 @@ def test_another_open_tab_does_not_keep_the_fr5_moving(browser):
         assert page.viewers == 1 and not page.panel["pedal"]
     finally:
         second.close()
+
+
+@pytest.mark.parametrize("dry", [True, False])
+def test_the_page_knows_that_a_repetition_is_dry(browser, dry):
+    """Only then it may offer its own pedal, and without it a dry run cannot be steered."""
+    browser.page.job = SimpleNamespace(
+        name="replay", params={"dry": dry}, events=[], live={}, live_number=0, pictures={},
+        running=False, verdict=None, close=lambda: None,
+    )  # fmt: skip
+    browser.open()
+    told = b""
+    while b'"test"' not in told:
+        told = browser.stream.readline()
+    assert json.loads(told.removeprefix(b"data: "))["dry"] is dry
+    browser.page.job = None
 
 
 def test_the_person_may_go_on_in_another_tab(browser):
@@ -562,6 +674,18 @@ def form(**changes):
     } | changes  # fmt: skip
 
 
+def test_a_folder_without_the_sdk_is_not_accepted(tmp_path):
+    """Python would run whatever lies there under the names of its own modules."""
+    file = tmp_path / "local.yaml"
+    with pytest.raises(ConfigError, match="no FAIRINO SDK in"):
+        settings.write(form(sdk_path=str(tmp_path)), file, None)
+    assert not file.exists()
+    (tmp_path / "fairino").mkdir()
+    (tmp_path / "fairino" / "Robot.py").touch()
+    settings.write(form(sdk_path=str(tmp_path)), file, None)
+    assert load_config(file).follower.options["sdk_path"] == str(tmp_path)
+
+
 def test_settings_are_saved_and_the_old_ones_kept(tmp_path):
     file = tmp_path / "local.yaml"
     file.write_text(NOBODY + "motion:\n  max_speed_deg_s: 5\n")
@@ -664,6 +788,29 @@ def test_saving_the_page_never_lowers_the_protection_of_the_table(tmp_path):
         settings.write(form(workspace=space | {"min_tool_height_mm": 30}), file, None)
     settings.write(form(workspace=space | {"min_tool_height_mm": 200}), file, None)
     assert load_config(file).workspace.min_mm[2] == 150
+
+
+@pytest.mark.parametrize("more", ["", "  min_tool_height_mm: 20\n"])
+def test_a_floor_below_the_base_that_was_written_by_hand_is_kept_too(tmp_path, more):
+    file = tmp_path / "local.yaml"
+    file.write_text(NOBODY + "workspace:\n  min_mm: [-400, -300, -50]\n" + more)
+    space = {"tool_offset_mm": [0, 0, 180], "min_tool_height_mm": -150}
+    before = file.read_text()
+    with pytest.raises(ConfigError, match="above -50 mm"):
+        settings.write(form(workspace=space), file, None)
+    assert file.read_text() == before
+    settings.write(form(workspace=space | {"min_tool_height_mm": -20}), file, None)
+    found = load_config(file).workspace
+    assert found.min_mm == (-400, -300, -50) and found.min_tool_height_mm == -20
+
+
+def test_a_height_of_zero_is_a_height(tmp_path):
+    file = tmp_path / "local.yaml"
+    file.write_text(NOBODY)
+    space = {"tool_offset_mm": [0, 0, 180], "min_tool_height_mm": 0}
+    settings.write(form(workspace=space), file, None)
+    assert load_config(file).workspace.min_tool_height_mm == 0
+    assert load_config(file).workspace.enabled
 
 
 def test_a_table_below_the_fr5_can_be_entered_and_changed(tmp_path):

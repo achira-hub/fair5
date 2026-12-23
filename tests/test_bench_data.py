@@ -74,7 +74,7 @@ def recorded(tmp_path_factory):
 
 def test_a_test_recording_measures_what_matters(recorded):
     b, person, verdict = recorded
-    assert verdict.status in ("ok", "warn"), person.results
+    assert verdict.status in ("ok", "warn"), (person.results, person.said[-5:])
     for name in ("Steps", "FR5 against its command", "Gripper", "overhead video"):
         assert person.status(name) in ("ok", "warn"), person.results
     episode = load(b.recordings / verdict.data["folder"]).episodes[0]

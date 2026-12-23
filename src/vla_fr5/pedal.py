@@ -1,4 +1,4 @@
-"""The only way in which this program asks a pedal. It does not trust the pedal's driver."""
+"""The only way in which this program asks a pedal or a button. It does not trust the driver."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import time
 from .interfaces import Button, ButtonSample, DriverError
 
 
-def read_pedal(button: Button) -> ButtonSample:
+def read_pedal(button: Button, name: str = "pedal") -> ButtonSample:
     """The state of the pedal. Raises DriverError for every kind of failure.
 
     A time in the future would make a silent pedal look pressed for as long as the time lies ahead.
@@ -15,13 +15,14 @@ def read_pedal(button: Button) -> ButtonSample:
     """
     try:
         sample = button.read()
+        sample = ButtonSample(bool(sample.pressed), float(sample.t))
     except DriverError:
         raise
     except Exception as e:
-        raise DriverError(f"the pedal does not answer: {type(e).__name__}: {e}") from e
+        raise DriverError(f"the {name} does not answer: {type(e).__name__}: {e}") from e
     if not sample.t <= time.monotonic():
         raise DriverError(
-            "the driver of the pedal gives a time that is no number or lies in the future. "
+            f"the driver of the {name} gives a time that is no number or lies in the future. "
             "It has to come from time.monotonic()"
         )
     return sample

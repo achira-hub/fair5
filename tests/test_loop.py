@@ -1,5 +1,7 @@
 """The loop with mocks and a made-up clock: servo mode always ends, whatever goes wrong."""
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -285,6 +287,30 @@ def test_the_fr5_was_moved_while_it_entered_servo_mode(bench, monkeypatch):
     monkeypatch.setattr(bench.robot, "servo_start", slow_start)
     assert sent_after_start(bench, monkeypatch) == []
     assert bench.snapshots[-1]["reason"] is Reason.TRACKING
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"emergency_stop": True}, Reason.FOLLOWER_FAULT),
+        ({"fault_main": 1}, Reason.FOLLOWER_FAULT),
+        ({"ready": False}, Reason.FOLLOWER_NOT_READY),
+        ({"queue_len": 1}, Reason.QUEUE),
+        ({"t": 1e9}, Reason.FOLLOWER_STALE),
+        ({"t": float("nan")}, Reason.FOLLOWER_STALE),
+        ({"q_deg": np.full(6, np.nan)}, Reason.FOLLOWER_FAULT),
+    ],
+)
+def test_something_happens_while_the_fr5_enters_servo_mode(bench, monkeypatch, change, reason):
+    """Entering can take seconds. Nothing may be sent to an FR5 that was stopped meanwhile."""
+    start, read = bench.robot.servo_start, bench.robot.read
+    began = []
+    monkeypatch.setattr(bench.robot, "servo_start", lambda period_s: began.append(start(period_s)))
+    monkeypatch.setattr(bench.robot, "read", lambda: replace(read(), **change) if began else read())
+    assert sent_after_start(bench, monkeypatch) == []
+    first = next(s for s in bench.snapshots if s["state"] is State.FAULT)
+    assert first["reason"] is reason
+    assert bench.robot.calls[1:4] == ["servo_start", "stop", "servo_end"]
 
 
 def sent_after_start(bench, monkeypatch) -> list:

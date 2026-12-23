@@ -128,10 +128,15 @@ def test_calibration(tmp_path):
     saved = load_config(None, (), b.calibration).mapping
     assert saved.sign == tuple(sign) and saved.offset_deg == tuple(offset) and saved.calibrated
 
-    # A third pose that does not fit shows that something is wrong.
+    # A third pose that does not fit shows that something is wrong. The good one stays.
+    before = b.calibration.read_text()
     rules[-1] = ("Pose 3", pose(far, eye=-110))
     person = Person(panel, rules)
     assert setup.calibration(b, person).status == "fail"
+    assert "not saved" in person.text("Calibration") and b.calibration.read_text() == before
+    b.calibration.unlink()
+    assert setup.calibration(b, Person(panel, rules)).status == "fail"
+    assert not b.calibration.exists()
 
 
 def cover(number):
@@ -532,6 +537,36 @@ def test_stopping_distance(tmp_path):
     for stop in verdict.data["stops"]:
         assert 8.7 < stop["speed"] < 11 and 0.1 < stop["seconds"] < 0.6 and 0.3 < stop["deg"] < 4
     assert verdict.data["tested"] == {6: 10.0}
+
+
+def test_a_stop_counts_only_for_the_speed_that_it_was_measured_at(tmp_path):
+    """The arm is stretched, so its tool is at its own limit while J1 turns slowly. Bent, J1 may
+    turn at full speed, and then the way to a standstill is longer."""
+    b, panel = bench(tmp_path, joint=1, angle=30.0, speed=60.0, times=1)
+    b.config = replace(
+        b.config,
+        motion=replace(b.config.motion, max_speed_deg_s=60.0, max_accel_deg_s2=150.0,
+                       fault_decel_deg_s2=300.0),
+    )  # fmt: skip
+    fast = 0.9 * motion._swing(b.config, READY, 1, 30.0)[1]
+
+    def swing(p):
+        hold(p)
+        before, even = p.panel.arm("fr5")[0], 0
+        for _ in range(400):
+            time.sleep(0.05)
+            now = p.panel.arm("fr5")[0]
+            speed, before = abs(now - before) / 0.05, now
+            even = even + 1 if speed > fast else 0
+            if even > 5:
+                break
+        p.panel["pedal"] = 0
+
+    person = Person(panel, [("Joint 1 will", "go"), ("Hold the pedal, and", swing)])
+    verdict = motion.stopping(b, person)
+    assert verdict.status == "ok", person.results
+    assert verdict.data["stops"][0]["speed"] <= verdict.data["tested"][1] < 40
+    assert "bend the arm" in person.text("Counts for")
 
 
 def test_a_swing_that_cannot_reach_its_speed_is_refused(tmp_path):

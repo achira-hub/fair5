@@ -13,7 +13,8 @@ import numpy as np
 
 from . import drivers
 from .config import Config
-from .interfaces import Axis, Device, DriverError, Gripper
+from .interfaces import Axis, Button, Device, DriverError, Gripper
+from .pedal import read_pedal
 from .process import ControlProcess
 from .worker import Worker
 
@@ -29,6 +30,8 @@ SILENT_S = 5.0
 """A control process that says nothing for so long hangs. Its longest call to the FR5 is shorter."""
 
 
+SILENT_BUTTON_S = 1.0
+"""A gripper button that is silent for so long is broken or unplugged."""
 SILENT_GRIPPER_S = 5.0
 """A call to the gripper that takes so long hangs. The slowest gripper has finished moving then."""
 
@@ -118,8 +121,8 @@ class GripperControl:
         if not self._used:
             self._first = value if self._first != self._first else self._first
             self._used = abs(value - self._first) > FIRST_USE
-        wanted = self._wanted(value) if self._used else self.command
-        if self._used and (wanted != self.command or not self.known):
+        wanted = self._wanted(value) if self._used else None
+        if wanted is not None and (wanted != self.command or not self.known):
             # Noted before the call: some grippers answer only when they have finished moving.
             self.command, self.known = wanted, True
             if not self.has_sensor:
@@ -142,21 +145,24 @@ class GripperControl:
         """How old `state` is. Always 0 without a sensor."""
         return now - self._state_t if self.has_sensor else 0.0
 
-    def _wanted(self, value: float) -> float:
+    def _wanted(self, value: float) -> float | None:
+        """What the input asks for, or None if it asks for nothing now. `command` is only a guess
+        until something was asked for, so it must never be sent just because it is there: the
+        gripper would open and drop what it holds."""
         if self._behaviour == "proportional":
             if self._continuous:
                 # The two ends are always reached, whatever the smallest step is.
                 small = abs(value - self.command) < SMALLEST_STEP and value not in (0, 1)
-                return self.command if small else float(value)
+                return None if small and self.known else float(value)
             if value < CLOSE_BELOW:
                 return 0.0
-            return 1.0 if value > OPEN_ABOVE else self.command
+            return 1.0 if value > OPEN_ABOVE else None
         pressed = bool(value)
         if self._behaviour == "momentary":
             return 0.0 if pressed else 1.0
         swap = pressed and not self._was_pressed
         self._was_pressed = pressed
-        return 1.0 - self.command if swap else self.command
+        return 1.0 - self.command if swap else None
 
 
 class TeleopSession:
@@ -197,10 +203,7 @@ class TeleopSession:
                 behaviour = config.inputs.gripper.behaviour
                 self.gripper = GripperControl(gripper, behaviour, continuous)
 
-                def read() -> float:
-                    return source.position() if isinstance(source, Axis) else source.read().pressed
-
-                self._work(stack, "gripper", 0.01, lambda: self.gripper.update(read()), arm, input_)
+                self._work(stack, "gripper", 0.01, lambda: self._follow(source), arm, input_)
             if gripper.can_read_while_moving:
                 self._work(stack, "gripper position", 0.01, self.gripper.look, arm)
             stack.enter_context(self.control)
@@ -213,6 +216,22 @@ class TeleopSession:
         stack.callback(shared.close)
         device.connect()
         return shared
+
+    def _follow(self, source: Button | Axis) -> None:
+        """One look at the operator's button or trigger."""
+        if isinstance(source, Axis):
+            return self.gripper.update(source.position())
+        asked = time.monotonic()  # before the call, so that a slow answer counts as old
+        sample = read_pedal(source, "gripper button")
+        age = asked - sample.t
+        if age <= self.config.safety.hold_max_age_s:
+            self.gripper.update(sample.pressed)
+        elif age <= SILENT_BUTTON_S:
+            # Nobody knows whether it is still pressed. The gripper keeps what it has.
+            if not self._can_read_while_moving:
+                self.gripper.look()
+        else:
+            raise DriverError(f"the gripper button has given no sign of life for {age:.1f} s")
 
     def _replay_gripper(self) -> None:
         snapshot = self.control.snapshot()

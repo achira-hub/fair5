@@ -65,9 +65,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("run", help="for example pi05-cube, or pi05-cube/2000 for an earlier checkpoint")
     p.add_argument(
         "--listen",
-        default="tcp/127.0.0.1:7447",
         metavar="ADDRESS",
-        help="default tcp/127.0.0.1:7447, which only this computer can reach",
+        help="for example tcp/127.0.0.1:7447, which every user of this computer can reach. "
+        "Without it, only you can reach the model",
     )
     p.add_argument("--rtc", action="store_true", help="also offer real-time chunking")
     p.add_argument("--dataset", type=Path, help="only for a checkpoint without a robot description")

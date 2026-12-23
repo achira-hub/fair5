@@ -323,7 +323,11 @@ def calibration(b: Bench, talk: Talk) -> Verdict:
             answer = talk.choose(
                 "Do these values look right?",
                 "Sign +1 and offset 0 are normal for most joints. Look twice at any other value.",
-                {"save": "Save them", "again": "Start again", "drop": "Do not save"},
+                {
+                    "save": "Yes. Check them with a third pose",
+                    "again": "Start again",
+                    "drop": "Stop, and save nothing",
+                },
             )
             if answer == "drop":
                 talk.result("Calibration", "skip", "not saved")
@@ -332,16 +336,13 @@ def calibration(b: Bench, talk: Talk) -> Verdict:
                 sure = talk.choose(
                     "Look at these joints once more", f"{odd} Turn each of them on both arms, and "
                     "watch from behind each base.",
-                    {"sure": "I have checked them. Save", "again": "Start again"},
+                    {"sure": "I have checked them. Go on", "again": "Start again"},
                 )  # fmt: skip
                 answer = "save" if sure == "sure" else "again"
             if answer == "save":
                 break
-        b.calibration.parent.mkdir(parents=True, exist_ok=True)
-        save(found, b.calibration)
-        far = float(found.leftover_deg.max())
-        talk.result("Calibration", "ok", f"saved. The two poses agreed within {far:.1f} deg")
 
+        # Not saved yet: a wrong one would replace the one that worked until now.
         mapping = JointMapping(np.array(found.sign, float), np.array(found.offset_deg, float))
         text = (
             "Bring both arms into the same pose once more. Every joint must be at least "
@@ -366,6 +367,13 @@ def calibration(b: Bench, talk: Talk) -> Verdict:
             if abs(deg) > WRONG_DEG:
                 status, text = "fail", f"{text}. Its sign or offset is wrong. Calibrate again"
             talk.result(f"J{i + 1}", status, text)
+    if (abs(error) > WRONG_DEG).any():
+        talk.result("Calibration", "fail", "not saved. The one from before is still in its file")
+    else:
+        b.calibration.parent.mkdir(parents=True, exist_ok=True)
+        save(found, b.calibration)
+        far = float(found.leftover_deg.max())
+        talk.result("Calibration", "ok", f"saved. The first two poses agreed within {far:.1f} deg")
     return talk.verdict(calibration=table, error_deg=error)
 
 

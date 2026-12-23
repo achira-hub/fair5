@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ..config import PROJECT_ROOT, Config
+from ..config import PROJECT_ROOT, Config, check_only_ours
 from ..store import append_line, read_lines
 from .talk import Verdict, plain
 from .tests import BY_NAME, TESTS, Test
@@ -85,12 +85,17 @@ class History:
 
     def _compare_hardware(self, now: dict[str, str]) -> None:
         """A robot with another model or firmware is another robot for every test."""
-        before: dict[str, str] = {}
-        for line in self.lines():
-            before |= line.get("hardware") or {}
+        before = self.robots()
         for name, version in now.items():
             if version and before.get(name) and before[name] != version:
                 self.exchanged(f"the {name} was {before[name]}, and is {version} now")
+
+    def robots(self) -> dict[str, str]:
+        """Model and firmware of the robots that the tests which count now were done with."""
+        found: dict[str, str] = {}
+        for _, line in self._usable():
+            found |= {name: v for name, v in (line.get("hardware") or {}).items() if v}
+        return found
 
     def exchanged(self, what: str) -> None:
         """A robot, the gripper or a tool was exchanged, so nothing that was tested counts now."""
@@ -103,6 +108,7 @@ class History:
         except OSError:
             return []
         if self._read is None or self._read[0] != (s.st_mtime_ns, s.st_size):
+            check_only_ours(self.path)
             self._read = (s.st_mtime_ns, s.st_size), read_lines(self.path)
         return self._read[1]
 

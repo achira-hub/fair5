@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 from collections import Counter
@@ -19,6 +20,11 @@ ENOUGH_TRIALS = 10
 """With fewer, one lucky trial decides."""
 ENOUGH_FOR_A_TASK = 5
 """With fewer in one of the tasks, two equal models look different in more than 5% of cases."""
+RARE = 0.01
+"""A winner is named if two equal models would differ as much in at most so many cases. Not in the
+usual 5%, because people look again after every few trials, and stop as soon as there is a winner.
+Even if somebody looks after every single trial, up to 100 with each model, two equal models then
+get a winner in at most 5% of all comparisons."""
 LONG_ENOUGH_S = 3.0
 """A shorter trial was stopped for another reason, before the arm could get anywhere."""
 
@@ -95,9 +101,16 @@ def never_counted(folders: Sequence[Path]) -> list[str]:
     return lines
 
 
+NO_COMMON_TASK = "No task was tried with all of these models, so their order says nothing."
+
+
+def common_tasks(groups: Sequence[Group]) -> list[str]:
+    return [t for t in groups[0].tasks if all(t in g.tasks for g in groups)] if groups else []
+
+
 def ranked(groups: Sequence[Group]) -> list[Group]:
     """The best first, by the tasks that all of them have tried."""
-    common = [t for t in groups[0].tasks if all(t in g.tasks for g in groups)] if groups else []
+    common = common_tasks(groups)
     return sorted(groups, key=lambda g: -(g.average(common) if common else g.share))
 
 
@@ -125,11 +138,13 @@ def report(folders: Sequence[Path]) -> str:
 
 
 def compared(groups: Sequence[Group]) -> list[str]:
-    """The best with every other one. With many models, one of them always looks good by chance, so
-    each comparison then has to be clearer (Bonferroni)."""
-    pairs = len(groups) * (len(groups) - 1) // 2
-    z = 1.96 if pairs == 1 else NormalDist().inv_cdf(1 - 0.025 / pairs)
-    return [judge(groups[0], other, z) for other in groups[1:]]
+    """The best with every other one. Without a task that all have tried, nobody can say which is
+    the best, so then every one with every other one. With many models, one of them always looks
+    good by chance, so each comparison then has to be clearer (Bonferroni)."""
+    pairs = list(itertools.combinations(groups, 2))
+    if groups and common_tasks(groups):
+        return [judge(groups[0], other, len(pairs)) for other in groups[1:]]
+    return [NO_COMMON_TASK, *(judge(a, b, len(pairs)) for a, b in pairs)] if pairs else []
 
 
 def same_model_elsewhere(folder: Path, model: str) -> list[str]:
@@ -156,7 +171,9 @@ def settings_that_differ(trials: Sequence[dict[str, Any]]) -> str:
     return " and ".join(changed)
 
 
-def judge(best: Group, other: Group, z: float = 1.96) -> str:
+def judge(best: Group, other: Group, pairs: int = 1) -> str:
+    """`pairs`: how many comparisons are made at the same time."""
+    z = NormalDist().inv_cdf(1 - 0.025 / pairs)
     if best.model == other.model and best.slower == other.slower:
         return (
             f"WARNING: {best.name} and {other.name} hold trials of the same model, so there is "
@@ -165,13 +182,15 @@ def judge(best: Group, other: Group, z: float = 1.96) -> str:
     tasks = [t for t in best.tasks if t in other.tasks]
     if not tasks:
         return f"{best.name} or {other.name}: they never tried the same task, so nobody can say."
-    notes = []
+    notes, unfair = [], []
     if len(tasks) < len({*best.tasks, *other.tasks}):
         notes.append(f"Only the {len(tasks)} tasks that both have tried are compared.")
     if best.slower != other.slower:
-        notes.append("WARNING: they ran at different speeds, so this is unfair.")
+        unfair.append("they ran at different speeds")
     if unlike := settings_that_differ([*best.trials, *other.trials]):
-        notes.append(f"WARNING: {unlike} was not the same for both, so this is unfair.")
+        unfair.append(f"{unlike} changed between their trials")
+    if unfair:
+        notes.append(f"WARNING: {', and '.join(unfair)}, so this comparison is unfair.")
     remarks = "".join(f" {note}" for note in notes)
 
     def tried(g: Group) -> int:
@@ -197,7 +216,12 @@ def judge(best: Group, other: Group, z: float = 1.96) -> str:
         best, other, low, high = other, best, -high, -low
     if low > 0:
         by_chance = chance_of_such_a_gap(best, other, tasks)
-        if by_chance <= 2 * (1 - NormalDist().cdf(z)):
+        if by_chance <= RARE / pairs and unfair:
+            return (
+                f"{best.name} succeeded more often than {other.name}, by {low:.0%} to {high:.0%}, "
+                f"but this does not show which model is better.{remarks}"
+            )
+        if by_chance <= RARE / pairs:
             return f"{best.name} is better than {other.name}, by {low:.0%} to {high:.0%}.{remarks}"
         return (
             f"{best.name} or {other.name}: cannot be told apart yet. Two equal models would differ "

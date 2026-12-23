@@ -24,7 +24,7 @@ from dataclasses import asdict, replace
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
@@ -49,6 +49,10 @@ CLOSED_S = 2.0
 """After this long without a sign of life from the page, a test with motion or with a loose UR3 is
 stopped. An open page gives one at least every second."""
 LONGEST_REQUEST = 1_000_000
+STRANGER_S = 10.0
+"""So long a connection may be silent that has not shown the key yet."""
+ONCE_S = 30.0
+"""The key that starts the browser must be used within this time."""
 
 
 class Page:
@@ -83,7 +87,8 @@ class Page:
         self.viewers = 0
         self._seen = time.monotonic()
         self._owner = ""
-        """The tab of the browser in which the person works. Only this one keeps a test going."""
+        """The tab of the browser in which the person has started a test or pressed something last.
+        Only this one keeps a test going."""
         self._lock = threading.RLock()
         self._closing = threading.Event()
         self._saved: Job | None = None
@@ -225,6 +230,13 @@ class Page:
         """The person has pressed something here, so from now on this tab counts."""
         self._owner, self._seen = tab, time.monotonic()
 
+    def between_tests(self, change: Callable[[], object]) -> None:
+        """A test that is just starting must see either all of this change or nothing of it."""
+        with self._lock:
+            if self.job and self.job.running:
+                raise ConfigError("a test is running. End it first")
+            change()
+
     def close(self) -> None:
         self._closing.set()
         if self.job:
@@ -280,28 +292,41 @@ class Page:
 
 class Handler(BaseHTTPRequestHandler):
     page: Page
-    key: str
     protocol_version = "HTTP/1.1"
     server_version = "vla-fr5"
+    timeout = STRANGER_S
+    """Until this connection has shown the key. After that it may be silent as long as it likes: one
+    that is closed while the page wants to press Stop on it would lose the press."""
 
     def log_message(self, format: str, *args: Any) -> None:
         pass
 
+    @property
+    def _door(self) -> Server:
+        return cast(Server, self.server)
+
     def _port(self) -> int:
-        return int(self.server.server_address[1])  # type: ignore[index, arg-type]
+        return int(self._door.server_address[1])
 
     # --- who may ask
 
-    def _allowed(self) -> bool:
+    def _meant_for_this_page(self) -> bool:
+        """Another web page can send a request here, under its own name."""
         port = self._port()
-        # Another web page can send a request here, under its own name. These checks stop it.
-        if self.headers.get("Host") not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+        return self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}")
+
+    def _allowed(self) -> bool:
+        if not self._meant_for_this_page():
             return False
         cookie = SimpleCookie(self.headers.get("Cookie", ""))
-        given = cookie.get(f"vla_fr5_{port}")
-        return given is not None and secrets.compare_digest(given.value, self.key)
+        given = cookie.get(f"vla_fr5_{self._port()}")
+        if given is None or not same(given.value, self._door.key):
+            return False
+        self.connection.settimeout(None)
+        return True
 
     def _refuse(self) -> None:
+        self.close_connection = True
         text = "Open the page with the address that `vla-fr5 web` shows in the terminal."
         self._send(403, text.encode(), "text/plain; charset=utf-8")
 
@@ -311,9 +336,11 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
         port = self._port()
-        if url.path == "/" and self.server.opens(query.get("key", "")):  # type: ignore[attr-defined]
+        if not self._meant_for_this_page():
+            return self._refuse()
+        if url.path == "/" and self._door.opens(query.get("key", "")):
             self.send_response(303)
-            cookie = f"vla_fr5_{port}={self.key}; HttpOnly; SameSite=Strict; Path=/"
+            cookie = f"vla_fr5_{port}={self._door.key}; HttpOnly; SameSite=Strict; Path=/"
             self.send_header("Set-Cookie", cookie)
             self.send_header("Location", "/")
             self.send_header("Content-Length", "0")
@@ -358,15 +385,15 @@ class Handler(BaseHTTPRequestHandler):
         port = self._port()
         origin = self.headers.get("Origin", f"http://{self.headers.get('Host')}")
         good = (f"http://127.0.0.1:{port}", f"http://localhost:{port}")
-        length = int(self.headers.get("Content-Length") or 0)
+        length = self.headers.get("Content-Length", "0")
         kind = self.headers.get("Content-Type", "")
         if (
-            not self._allowed() or origin not in good or length > LONGEST_REQUEST
-            or not kind.startswith("application/json")
+            not self._allowed() or origin not in good or not kind.startswith("application/json")
+            or "Transfer-Encoding" in self.headers  # then the length means nothing
+            or not (length.isascii() and length.isdigit() and int(length) <= LONGEST_REQUEST)
         ):  # fmt: skip
-            self.close_connection = True
             return self._refuse()
-        body = self.rfile.read(length)
+        body = self.rfile.read(int(length))
 
         def act() -> dict[str, Any]:
             try:
@@ -397,11 +424,9 @@ class Handler(BaseHTTPRequestHandler):
             case "/api/alive":
                 page.alive(tab)
             case "/api/exchanged":
-                if job and job.running:
-                    raise ConfigError("a test is running. End it first")
                 if not (what := str(sent.get("what", "")).strip()):
                     raise ConfigError("write what you have exchanged")
-                page.history.exchanged(what[:200])
+                page.between_tests(lambda: page.history.exchanged(what[:200]))
             case "/api/panel":
                 page.set_panel(sent, tab)
             case "/api/leave_out":
@@ -409,9 +434,9 @@ class Handler(BaseHTTPRequestHandler):
             case "/api/settings":
                 if page.practice:
                     raise ConfigError("practice uses no settings")
-                if job and job.running:
-                    raise ConfigError("a test is running. End it first")
-                settings.write(sent, page.settings_file, page.calibration)
+                page.between_tests(
+                    lambda: settings.write(sent, page.settings_file, page.calibration)
+                )
             case _:
                 raise ConfigError("there is no such action")
 
@@ -486,17 +511,18 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(b"retry: 300\n\n")
-        page = self.page
+        page, key = self.page, self._door.key
         with page._lock:
             page.viewers += 1
         job, count, live, panel, sent = None, 0, -1, None, 0.0
         try:
-            while not page._closing.is_set():
+            while not page._closing.is_set() and self._door.key == key:
                 out: dict[str, Any] = {}
                 now = time.monotonic()
                 if page.job is not job:
                     job, count, live = page.job, 0, -1
                     out["test"] = job.name if job else None
+                    out["dry"] = bool(job and job.params.get("dry"))
                 if job:
                     if len(job.events) > count:
                         out["events"] = job.events[count:]
@@ -519,14 +545,23 @@ class Handler(BaseHTTPRequestHandler):
                 page.viewers -= 1
 
 
+def same(a: str, b: str) -> bool:
+    """Takes equally long for every wrong key, so nobody can guess it letter by letter."""
+    return secrets.compare_digest(a.encode(), b.encode())
+
+
 class Server(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, page: Page, port: int) -> None:
+    def __init__(
+        self, page: Page, port: int, warn: Callable[[str], object] = lambda text: None
+    ) -> None:
         self.page, self.key = page, secrets.token_urlsafe(16)
-        self._once = secrets.token_urlsafe(16)
-        handler = type("PageHandler", (Handler,), {"page": page, "key": self.key})
-        super().__init__(("127.0.0.1", port), handler)
+        self._once, self._warn = secrets.token_urlsafe(16), warn
+        self._made = time.monotonic()
+        self._used: float | None = None
+        self._one_at_a_time = threading.Lock()
+        super().__init__(("127.0.0.1", port), type("PageHandler", (Handler,), {"page": page}))
 
     @property
     def address(self) -> str:
@@ -535,14 +570,27 @@ class Server(ThreadingHTTPServer):
     @property
     def address_for_once(self) -> str:
         """For starting the browser. Other users of this computer can see how a program was started,
-        so this one opens the page only a single time."""
+        so this one opens the page only a single time, and only at the beginning."""
         return f"http://127.0.0.1:{self.server_address[1]}/?key={self._once}"
 
     def opens(self, key: str) -> bool:
-        if self._once and secrets.compare_digest(key, self._once):
-            self._once = ""
-            return True
-        return secrets.compare_digest(key, self.key)
+        with self._one_at_a_time:
+            if not same(key, self._once):
+                return same(key, self.key)
+            now = time.monotonic()
+            if self._used is None and now - self._made < ONCE_S:
+                self._used = now
+                return True
+            if self._used is not None and now - self._used < ONCE_S:
+                # The browser of this person and somebody else: one of them was faster. Nobody knows
+                # which one, so the page is closed for both.
+                self._used = float("-inf")
+                self.key = secrets.token_urlsafe(16)
+                self._warn(
+                    "SOMEBODY ELSE ON THIS COMPUTER TRIED TO OPEN THIS PAGE. Nobody can use it any "
+                    f"more. Open this new address, and tell nobody:\n\n  {self.address}\n"
+                )
+            return False
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         logging.debug("a request failed", exc_info=True)
@@ -550,7 +598,7 @@ class Server(ThreadingHTTPServer):
 
 def run_web(page: Page, port: int, stop: Callable[[], object], browser: bool = True) -> int:
     try:
-        server = Server(page, port)
+        server = Server(page, port, print)
     except OSError as e:
         page.close()
         raise ConfigError(f"port {port} cannot be used ({e}). Add for example --port 8020") from e

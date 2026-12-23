@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import dataclasses
+import grp
 import math
+import os
+import pwd
+import shlex
+import stat
 import types
 import typing
 from dataclasses import dataclass
@@ -365,7 +370,40 @@ class _NoDoubles(yaml.SafeLoader):
         return super().construct_mapping(node, deep)
 
 
+def _only_me(group: int) -> bool:
+    """Many Linux systems give every person a group of their own. Its files are writable for it."""
+    try:
+        me, found = pwd.getpwuid(os.getuid()).pw_name, grp.getgrgid(group)
+    except KeyError:
+        return False
+    return found.gr_name == me and set(found.gr_mem) <= {me}
+
+
+def check_only_ours(*paths: Path) -> None:
+    """Settings name programs that run here, and the list of passed tests lets the real FR5 move. So
+    other users of this computer must not be able to change these files. Nor their folder, where
+    they could put another file in the place of this one."""
+    trusted = {0, os.getuid(), PROJECT_ROOT.stat().st_uid}  # who can change this program anyway
+    there = [path.resolve() for path in paths if path.exists()]
+    for path in dict.fromkeys([*there, *(path.parent for path in there)]):
+        s = path.stat()
+        # In a folder like /tmp, everybody may add files, but only change their own.
+        shared = stat.S_ISDIR(s.st_mode) and s.st_mode & stat.S_ISVTX
+        by_group = s.st_mode & stat.S_IWGRP and not _only_me(s.st_gid)
+        if s.st_uid not in trusted:
+            raise ConfigError(
+                f"{path} belongs to another user of this computer, who could change it. Make a "
+                "copy of your own and use that"
+            )
+        if not shared and (by_group or s.st_mode & stat.S_IWOTH):
+            raise ConfigError(
+                f"other users of this computer can change {path}. Give this command: "
+                f"chmod go-w {shlex.quote(str(path))}"
+            )
+
+
 def read_yaml(path: Path) -> dict[str, Any]:
+    check_only_ours(path)
     try:
         data = yaml.load(path.read_text(encoding="utf-8"), _NoDoubles)
     except FileNotFoundError:

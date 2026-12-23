@@ -37,6 +37,7 @@ If there is a Slurm queue, `./vla` puts the GPU work into it, after it has check
 - **Queue and time limit.** Set them once at the top of `server/run.sh`.
 - **Small home folder.** Put this folder on a large disk. If you must keep it in your home folder, `export VLA_STORAGE=/path/to/large/disk/vla` in your `~/.bashrc` moves the downloads (about 60 GB), but not the trained models.
 - **Driver.** `setup` works with NVIDIA driver 525 or newer. For an older one, use `./vla setup cu118`.
+- **Fixed versions.** `setup` installs exactly the versions in `server/requirements-*.txt` and refuses files with another checksum. `download` takes the models and their tokenizers at fixed versions. After a change of `uv.lock`, write these lists again with `server/pin.sh`.
 - **GPU slices.** If `./vla info` shows a slice (MIG), you get only a part of the card. Ask for the whole card.
 - A message that TorchCodec cannot load FFmpeg is harmless. Videos are then read in another way, which can be slower. If your server offers FFmpeg 4 to 8 as a module, load it in `server/run.sh`, for example with `module load ffmpeg`.
 
@@ -81,7 +82,7 @@ A trained GR00T also needs its base model on the computer that runs it. `./vla d
 
 `./vla serve NAME` runs until you stop it or the job ends, and serves one robot at a time. The makers of pi0.5 name more than 8 GB of GPU memory for this, for example an RTX 4090.
 
-**The connection has no password.** So the server can be reached only from inside its own computer, and you connect through SSH. `serve` prints the command, also for a Slurm node behind a login computer. If your university does not allow SSH to compute nodes, ask its support for the right way. Do not open the server to the network with `--listen` instead: then everybody there could use it, and send wrong actions to your robot if they take its place.
+**The connection has no password.** So the server opens a file in a folder that only you can enter, and no port. You connect to it through SSH. `serve` prints the command, which is a new one each time, also for a Slurm node behind a login computer. The command ends at once if the port on the robot computer is already taken. If your university does not allow SSH to compute nodes, ask its support for the right way. Do not open a port with `--listen` instead: then every user of that computer, or of the network, could use the server, and send wrong actions to your robot by taking its place.
 
 - `--rtc` also offers real-time chunking.
 - Every checkpoint knows its robot, cameras and steps per second. A robot computer that differs is refused. A checkpoint from an older version of this program needs `--dataset` with the prepared dataset.

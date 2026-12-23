@@ -218,7 +218,7 @@ rsync -a YOU@GPU-COMPUTER:vla/runs/pi05-cube/new-episode.png .
 ./vla serve pi05-cube
 ```
 
-Its output shows a ready `ssh` command. **On the ROBOT computer**, start that command in a second terminal and leave it open. It prints nothing, and that is right.
+Its output shows a ready `ssh` command. **On the ROBOT computer**, start that command in a second terminal and leave it open. It prints nothing, and that is right. **If it prints an error or ends, there is no connection.** Do not go on then: another program could answer in place of your model. The command is a new one each time you start `serve`.
 
 Wait until the output on the GPU computer says `Policy server ready`. Then test the model **on the ROBOT computer**. Nothing moves. On the page, open **Answers of the model**. Choose the recording. Under **Only these episodes**, enter those that `./vla status pi05-cube` names, because the model has never seen them.
 
@@ -226,7 +226,8 @@ Wait until the output on the GPU computer says `Policy server ready`. Then test 
 
 | Problem | Do this |
 |---|---|
-| `No model answers` | Is `Policy server ready` there? Does the `ssh` command still run? |
+| `No model answers` | Is `Policy server ready` there? Does the `ssh` command still run, and is it the one from this start of `serve`? |
+| `ssh` says `cannot listen to port` or `Address already in use` | An older `ssh` command still runs. Close it, then start the new one |
 | `TOO SLOW` | See [If answers are slow](#if-answers-are-slow) |
 | `NOT USABLE` | The result in step 5 was good? Then compare camera names, sizes and places with those of the recording |
 
@@ -266,12 +267,12 @@ When it looks safe, choose a higher speed.
 
 ### Compare both models
 
-1. **On the GPU computer**, stop the first model with **Ctrl+C** or `scancel`. Start the other one with `./vla serve groot-cube`. If the output shows another `ssh` command than before, use that one.
+1. **On the GPU computer**, stop the first model with **Ctrl+C** or `scancel`. Start the other one with `./vla serve groot-cube`. End the old `ssh` command, and start the new one from the output.
 2. **On the ROBOT computer**, repeat steps 6 and 7 with it.
 3. Do the trials with **another name for the results**, here `groot-cube`. Use the same speed and the same number of trials: at least 10 for each model, and at least 5 for each task.
 4. Open **Compare models**.
 
-**You should see:** either which model is better, or that more trials are needed. With 10 trials each, even 8 against 5 successes can be chance.
+**You should see:** either which model is better, or that more trials are needed. With 10 trials each, only a very clear difference counts, such as 9 against 2 successes. With 20 each, 17 against 8 is enough. If the page warns that the comparison is unfair, for example because of different speeds, it names no winner.
 
 ### If the robot does not do the task
 

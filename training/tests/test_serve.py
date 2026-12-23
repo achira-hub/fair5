@@ -1,8 +1,11 @@
+import contextlib
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -65,7 +68,19 @@ def test_only_this_computer_can_reach_the_server_by_default(tmp_path, recording)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(serve, "serve", lambda *args: seen.update(args=args) or 0)
         assert cli.main(["serve", str(tmp_path / "last")]) == 0
-    assert seen["args"] == (model, "tcp/127.0.0.1:7447", "cuda", False, None)
+    assert seen["args"] == (model, None, "cuda", False, None)
+    with pytest.MonkeyPatch.context() as patch:
+        used = []
+
+        def run_server(config):
+            [address] = config.zenoh.listen_endpoints
+            folder = Path(address.removeprefix(serve.PRIVATE)).parent
+            used.append((folder, folder.stat().st_mode & 0o777))
+
+        patch.setattr("lerobot.scripts.lerobot_policy_server.serve", run_server)
+        assert serve.serve(model, device="cpu", dataset=recording) == 0
+    [(folder, rights)] = used
+    assert rights == 0o700 and not folder.exists()  # nobody else can look into it
     config = server_config(model, describe_robot(recording), "tcp/127.0.0.1:1", "cpu", True, "x")
     assert config.zenoh.listen_endpoints == ["tcp/127.0.0.1:1"]
     assert config.execution.supported_modes == ["chunk", "rtc_guided"]
@@ -143,7 +158,30 @@ def checkpoint(tmp_path_factory, recording) -> tuple[Path, Path]:
     return folder, recording
 
 
-def test_the_robot_gets_the_same_answer_as_an_offline_test(checkpoint):
+def instead_of_ssh(file: str) -> str:
+    """Passes everything on from a port to the server's private file, as `ssh -L` does."""
+    door = socket.create_server(("127.0.0.1", 0))
+
+    def pump(a, b):
+        with contextlib.suppress(OSError):
+            while data := a.recv(1 << 16):
+                b.sendall(data)
+            b.shutdown(socket.SHUT_WR)
+
+    def run():
+        while True:
+            here, _ = door.accept()
+            there = socket.socket(socket.AF_UNIX)
+            there.connect(file)
+            for way in ((here, there), (there, here)):
+                threading.Thread(target=pump, args=way, daemon=True).start()
+
+    threading.Thread(target=run, daemon=True).start()
+    return f"tcp/127.0.0.1:{door.getsockname()[1]}"
+
+
+@pytest.mark.parametrize("private", [True, False])
+def test_the_robot_gets_the_same_answer_as_an_offline_test(checkpoint, private):
     """From the command to the actions: units, colours, picture order and time order."""
     from vla_fr5_train.checks import open_dataset
     from vla_fr5_train.evaluate import load_model
@@ -154,12 +192,11 @@ def test_the_robot_gets_the_same_answer_as_an_offline_test(checkpoint):
         address = f"tcp/127.0.0.1:{free.getsockname()[1]}"
     server = subprocess.Popen(
         [Path(sys.executable).parent / "vla-fr5-train", "serve", folder.parent, "--device", "cpu",
-         "--listen", address],
+         *([] if private else ["--listen", address])],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )  # fmt: skip
     said = []
-    robot = read_note(folder)["robot"]
-    model = LeRobotModel(address, robot, 30, CAMERAS)
+    robot, model = read_note(folder)["robot"], None
     try:
         assert server.stdout
         for line in server.stdout:
@@ -167,6 +204,11 @@ def test_the_robot_gets_the_same_answer_as_an_offline_test(checkpoint):
             if "INFO" in line and "Policy server ready" in line:
                 break
         assert server.poll() is None, "".join(said)
+        if private:
+            [file] = re.findall(r"-L 7447:(\S+)", "".join(said))
+            address = instead_of_ssh(file)
+        assert ("WARNING" in "".join(said)) is not private
+        model = LeRobotModel(address, robot, 30, CAMERAS)
         model.connect()
         dataset, predict = open_dataset(root), load_model(folder, "cpu")
         for step in (0, 40):
@@ -179,6 +221,7 @@ def test_the_robot_gets_the_same_answer_as_an_offline_test(checkpoint):
             assert answer == pytest.approx(predict(item), abs=1e-4)
         assert model.horizon_s == pytest.approx(20 / 30)
     finally:
-        model.close()
+        if model:
+            model.close()
         server.terminate()
         server.wait(10)

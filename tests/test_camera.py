@@ -142,6 +142,27 @@ def test_a_camera_that_repeats_its_pictures_counts_as_slow_or_silent():
         assert 0.35 < half / good < 0.65
 
 
+@pytest.mark.parametrize("clock", [time.time, lambda: float("nan")])
+@pytest.mark.parametrize("good", [0, 5])
+def test_a_camera_with_the_wrong_clock_is_refused(clock, good):
+    """Its pictures would look new for ever, also after it froze."""
+
+    class Wrong(MockCamera):
+        count = 0
+
+        def read(self):
+            self.count += 1
+            picture = super().read()
+            return replace(picture, t=clock()) if self.count > good else picture
+
+    cameras = Cameras({"wrist": Wrong(64, 48, 100)})
+    with pytest.raises(DriverError, match=r"wrist.*time\.monotonic"), cameras:
+        end = time.monotonic() + 3
+        while cameras.problem() is None and time.monotonic() < end:
+            time.sleep(0.01)
+        raise DriverError(cameras.problem() or "nothing was noticed")
+
+
 def test_a_camera_that_fails_later_is_named():
     camera = Broken(pictures=3)
     with Cameras({"good": MockCamera(64, 48, 100), "wrist": camera}) as cameras:

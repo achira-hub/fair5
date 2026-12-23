@@ -366,7 +366,7 @@ def test_the_lock_holds_for_a_driver_with_any_name(driver):
 # --- found in the second review: docs/REVIEW_2.md
 
 
-@pytest.mark.parametrize("change", ["GetSoftwareVersion", "firmware"])
+@pytest.mark.parametrize("change", ["model", "firmware", "control box", "generation"])
 def test_an_exchanged_fr5_is_noticed_through_its_real_driver(history, phase_4, monkeypatch, change):
     """The page asks a made-up FR5, with the maker's own SDK."""
     from fake_fr5 import SDK, FakeFr5
@@ -394,13 +394,36 @@ def test_an_exchanged_fr5_is_noticed_through_its_real_driver(history, phase_4, m
         gate.check("follow", config, history)
         if change == "firmware":
             fake.answers["GetSoftwareVersion"] = [0, "FR5", "V3.8.3.1", "QX"]
-        else:
+        elif change == "model":
             fake.answers["GetSoftwareVersion"] = [0, "FR10", "V3.8.3", "QX"]
+        elif change == "control box":
+            fake.answers["GetSoftwareVersion"] = [0, "FR5", "V3.8.3", "QY"]
+        else:
+            fake.generation = "V5.0"
         connect()
         with pytest.raises(gate.NotTested):
             gate.check("follow", config, history)
     finally:
         fake.close()
+
+
+def test_the_robots_that_answer_must_be_the_tested_ones(history):
+    """What the control process compares with. A line of another computer says nothing here."""
+    assert history.robots() == {}
+    robots = {"UR3": "CB3", "FR5": "firmware 3.8.3"}
+    history.add("connections", real(), Verdict("ok", "", {"hardware": robots}), [])
+    assert history.robots() == robots
+    other = {"computer": "another", "hardware": {"UR3": "CB3", "FR5": "firmware 3.7.8"}}
+    line = json.loads(history.path.read_text().splitlines()[-1]) | other
+    with history.path.open("a") as file:
+        file.write(json.dumps(line) + "\n")
+    assert history.robots() == robots
+    # So the same FR5 as before is no exchanged one, and the tests of this computer still count.
+    everything_before(history, "follow", without=("connections",))
+    history.add("connections", real(), Verdict("ok", "", {"hardware": robots}), [])
+    assert not any(line["test"] == "exchanged" for line in history.lines())
+    history.exchanged("a new gripper")
+    assert history.robots() == {}
 
 
 def test_a_robot_that_does_not_tell_its_version_is_a_failure(monkeypatch):
@@ -412,6 +435,17 @@ def test_a_robot_that_does_not_tell_its_version_is_a_failure(monkeypatch):
     monkeypatch.setattr(drivers, "make_follower", lambda config, enable_motion: MockFollower())
     with pytest.raises(DriverError, match="UR3 does not tell its model"):
         hardware(Bench(load_config()))
+
+
+def test_after_a_failure_no_test_moves_all_joints(history, phase_4):
+    """Repeatability moves all joints at once, as following does."""
+    everything_before(history, "record")
+    gate.check("repeatability", real(), history)
+    passed(history, "follow", status="fail")
+    for name in ("repeatability", "record", "replay"):
+        with pytest.raises(gate.NotTested) as e:
+            gate.check(name, real(), history)
+        assert e.value.test == "follow"
 
 
 @pytest.mark.parametrize("name", ["one_joint", "every_stop", "stopping", "follow"])

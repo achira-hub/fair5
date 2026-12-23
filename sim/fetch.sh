@@ -9,6 +9,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 firmware=${1:-3.8.3}
+echo "$firmware" | grep -qxE '[0-9]+\.[0-9]+\.[0-9]+' ||
+    { echo "Give the firmware version as three numbers, for example 3.8.3" >&2; exit 1; }
 
 checkout() { # folder, repository, commit or tag, paths...
     folder=third_party/$1 repository=$2 version=$3
@@ -25,8 +27,17 @@ checkout frcobot_ros2 https://github.com/FAIR-INNOVATION/frcobot_ros2 \
     37a337b2cec40256389a0c342b1a7727d2c7159f \
     /fairino_description/urdf/fairino5_v6.urdf /fairino_description/meshes/fairino5_v6/
 
-tag=$(git ls-remote --tags --refs https://github.com/FAIR-INNOVATION/fairino-python-sdk |
-    sed 's|.*refs/tags/||' | grep -E "robot_?v?$firmware(\.[0-9]+)?\$" | sort -t_ -k1,1V | tail -1)
-[ -n "$tag" ] || { echo "FAIRINO has no Python SDK for firmware $firmware" >&2; exit 1; }
-checkout "fairino_sdk_$firmware" https://github.com/FAIR-INNOVATION/fairino-python-sdk "$tag" /LICENSE "/linux/fairino/*.py"
+sdk=https://github.com/FAIR-INNOVATION/fairino-python-sdk
+case $firmware in # a name on GitHub can be moved to other files later, but not these numbers
+3.7.8) version=6565f333619c5cbf55855bb88463ecebbd98598c ;; # v2.0.8_robot3.7.8
+3.8.3) version=7d025ca9bf04011e683dd7d2ac055e6a379384fe ;; # v2.1.3.1_robot3.8.3
+*)
+    number=$(echo "$firmware" | sed 's/\./\\./g')
+    version=$(git ls-remote --tags --refs $sdk | sed 's|.*refs/tags/||' |
+        grep -E "robot_?v?$number(\.[0-9]+)?\$" | sort -t_ -k1,1V | tail -1)
+    [ -n "$version" ] || { echo "FAIRINO has no Python SDK for firmware $firmware" >&2; exit 1; }
+    echo "This program was tested with the SDK for 3.7.8 and 3.8.3, not with this one."
+    ;;
+esac
+checkout "fairino_sdk_$firmware" $sdk "$version" /LICENSE "/linux/fairino/*.py"
 echo "Use it with: --set follower.options.sdk_path=third_party/fairino_sdk_$firmware/linux"

@@ -186,7 +186,8 @@ TESTS = (
         "repeatability", "Movement", "Repeatability",
         "The FR5 goes to the same two poses many times. It shows how far apart the places are "
         "where it stops, after ISO 9283.",
-        motion.repeatability, "FR5", uses=("follower", "motion", "tool"), needs=("stopping",),
+        motion.repeatability, "FR5", uses=("follower", "motion", "tool"),
+        needs=("follow", "stopping"),  # all joints move at once, as while it follows
         fields=(_number("times", "Rounds", 30, 3, 100),
                 _number("angle", "Turn each joint by", 10, 2, 30, "deg"),
                 {**SPEED, "default": 10},

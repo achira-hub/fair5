@@ -17,7 +17,7 @@ It refuses to move the real FR5, on the page and in every command, until all of 
 - You have entered the weight on the UR3, the length of the tool on the FR5 (or that nothing is mounted), and the lowest allowed height of its tip.
 - Every earlier test was passed **with the settings in use now**, for the joints that will move, and at the speed that they will have.
 - The pedal, the unplugged pedal and both emergency stops were tested **today**.
-- The robots and this computer are still the same. If the model or the firmware has changed, every test is open again.
+- The robots and this computer are still the same. If the model or the firmware has changed, every test is open again. The program asks the robots for both each time it connects. **It cannot notice another robot of the same model and firmware**: enter that on the **Settings** page yourself.
 - You have ticked the whole checklist, or typed the word that the command asks for.
 
 ## What must be ready
@@ -93,7 +93,7 @@ The simulators cannot press the emergency stop, so this is its first test with t
 **The program does not move any other joint before this test is passed.** Try these two yourself as well, with **Follow the UR3** and only J6 (step 6), while joint 6 is turning slowly:
 
 - Press **Stop the test** with the pedal held.
-- Close the page in the browser with the pedal held. The FR5 slows down after about 2 seconds, also if the page is still open in another tab.
+- Close the tab in which you pressed the buttons, with the pedal held. The FR5 slows down after about 2 seconds, also if the page is still open in another tab.
 
 ## 5. The other joints by themselves
 

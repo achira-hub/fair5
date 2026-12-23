@@ -90,7 +90,27 @@ def test_packets_without_a_running_number_are_refused(robot):
         Fr5Follower("127.0.0.1", str(SDK)).connect()
 
 
-@pytest.mark.parametrize("firmware", ["V3.8.1", "V3.7.8", "V3.8.4", "V3.9.5"])
+def test_a_new_packet_counts_also_if_it_has_the_time_of_the_last_one(robot, follower):
+    """An emergency stop could be in it."""
+    before = follower.read()
+    packet, _ = follower._status.newest()
+    stopped = type(packet).from_buffer_copy(bytes(packet))
+    stopped.EmergencyStop = 1
+    follower._status.newest = lambda: (stopped, before.t)
+    after = follower.read()
+    assert after.t == before.t and after.emergency_stop
+
+
+@pytest.mark.parametrize("joint", range(6))
+def test_a_speed_that_is_no_number_is_not_standing_still(robot, follower, joint):
+    speeds = [0.0] * 6
+    speeds[joint] = float("nan")
+    assert sample(robot, follower, actual_qd=speeds).busy
+
+
+@pytest.mark.parametrize(
+    "firmware", ["V3.8.1", "V3.7.8", "V3.8.4", "V3.9.5", "V3.8.4-1", "V3.9.5-rc1"]
+)
 def test_the_firmware_must_be_exactly_that_of_the_sdk(robot, firmware):
     """Between 3.8.1 and 3.8.3, ServoJ got one more value."""
     robot.firmware = firmware

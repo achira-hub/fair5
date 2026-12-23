@@ -48,7 +48,8 @@ up)
     docker run -d --platform linux/amd64 --name vla-fr5sim --label firmware="$firmware" \
         --network $network --ip 192.168.58.2 "fairino_simmachine:$firmware" >/dev/null
     docker run -d --platform linux/amd64 --name vla-ursim -e ROBOT_MODEL=UR3 \
-        --network $network --ip 192.168.58.10 universalrobots/ursim_cb3:3.15.8 >/dev/null
+        --network $network --ip 192.168.58.10 \
+        universalrobots/ursim_cb3:3.15.8@sha256:a86399b5941df414e8598243ad045c78c537b8ee857ccb093be5e27d2b9a1119 >/dev/null
     inside python sim/start_controllers.py
     ;;
 test)

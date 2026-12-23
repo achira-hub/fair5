@@ -433,7 +433,8 @@ def read_lines(path: Path) -> list[dict[str, Any]]:
 def append_line(path: Path, values: dict[str, Any]) -> None:
     """On the disk when this returns. Half a line from a crash before stays alone."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    half = path.is_file() and path.stat().st_size and not path.read_bytes().endswith(b"\n")
+    path.touch(mode=0o644)  # others may read it. Only for a new file
+    half = path.stat().st_size and not path.read_bytes().endswith(b"\n")
     with path.open("a", encoding="utf-8") as file:
         file.write("\n" * bool(half) + json.dumps(values, ensure_ascii=False) + "\n")
         file.flush()

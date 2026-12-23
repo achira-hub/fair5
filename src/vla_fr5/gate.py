@@ -7,6 +7,8 @@
        these settings, these joints and this speed, and the
        stops were tested today.
     4. A person has read the checklist and confirmed it.        confirm, or the page
+    5. The robots that answer now are the ones that were        tested_robots, asked by the
+       tested: the same model and the same firmware.            control process once it is connected
 
 Only then may the control loop start, with its own limits and its hold-to-run pedal. Nothing in
 here applies to stand-ins.
@@ -18,7 +20,7 @@ from collections.abc import Callable, Sequence
 from datetime import datetime
 
 from . import drivers
-from .bench.history import History
+from .bench.history import HISTORY, History
 from .bench.tests import ALL, BY_NAME, DAILY, FIRST_SPEED, STEP_UP
 from .config import Config, ConfigError
 
@@ -136,6 +138,11 @@ def check(
     drivers.check_motion_lock(config, True)
     drivers.check_motion_setup(config)
     check_tests(name, config, history, model, joints, speed)
+
+
+def tested_robots() -> dict[str, str]:
+    """Model and firmware of the robots that were tested on this computer."""
+    return History(HISTORY).robots()
 
 
 def confirm(word: str, ask: Callable[[str], str] = input) -> None:

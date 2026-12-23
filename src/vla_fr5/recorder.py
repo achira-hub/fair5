@@ -92,8 +92,8 @@ class Recorder:
         self._first: dict[str, Frame] = {}
         self._newest: dict[str, Frame] = {}
         self._late = 0
-        self._told = 1.0
-        """What the gripper was told one step before."""
+        self._told: float | None = None
+        """What the gripper was told one step before, also while nothing is recorded."""
         self.stage = Stage.READY
         self.task = self._next_task()
 
@@ -136,6 +136,7 @@ class Recorder:
                 self._record(m, key)
             case Stage.REVIEW:
                 self._judge(key)
+        self._told = m.gripper_command
 
     # --- starting -------------------------------------------------------------------------------
 
@@ -197,12 +198,12 @@ class Recorder:
         # A fault of the UR3 or of this computer lets the FR5 slow down first. That is a fault too.
         if State(int(s["state"])) is State.FAULT or s["reason"] >= Reason.LEADER_STALE:
             return "a fault stopped the FR5."
-        if not m.now - s["t"] <= MAX_SNAPSHOT_AGE_S:
+        if not 0 <= m.now - s["t"] <= MAX_SNAPSHOT_AGE_S:
             return "the control loop was silent."
         if m.now - self._last > MAX_GAP_STEPS * self._period:
             return f"this computer was too slow and lost {(m.now - self._last) * 1000:.0f} ms."
         for name, picture in m.pictures.items():
-            if not m.now - picture.t <= self._config.dataset.max_picture_age_s:
+            if not 0 <= m.now - picture.t <= self._config.dataset.max_picture_age_s:
                 return f"the {name} camera gave no new picture for {m.now - picture.t:.2f} s."
         if not m.gripper_age_s <= MAX_GRIPPER_AGE_S:
             return (
@@ -215,8 +216,8 @@ class Recorder:
     def _add(self, m: Moment) -> None:
         # Without a sensor, the newest command would be state and action at once, and a model would
         # only learn to copy it. When it runs, it sees the command from before.
-        state = m.gripper_state if m.gripper_measured else self._told
-        self._told = m.gripper_command
+        before = m.gripper_command if self._told is None else self._told
+        state = m.gripper_state if m.gripper_measured else before
         self._store.add(
             build_frame(
                 m.snapshot,
@@ -321,6 +322,8 @@ class Recorder:
 
     def close(self) -> None:
         """Finish a running save. An episode without a verdict is discarded."""
+        if self.saving:
+            self._say("Both arms have stopped. The last episode is still being saved. Wait.")
         self._look_at_saving(wait=True)
         self._thread.shutdown()
         if self._store.steps:

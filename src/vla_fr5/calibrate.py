@@ -182,4 +182,5 @@ def save(result: Calibration, file: Path) -> None:
     # Written beside the old file and then swapped, so a crash cannot leave half a file.
     new = file.with_suffix(".new")
     new.write_text(text, encoding="utf-8")
+    new.chmod(0o644)  # others may read it, but not change it
     new.replace(file)

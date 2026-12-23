@@ -34,7 +34,7 @@ uv run python -m vla_fr5.sim.pick simulation.mp4
 
 ## Makers' controllers
 
-You need Docker. URSim is downloaded by itself. FAIRINO's SimMachine must be downloaded by hand: take the Docker version for your firmware from [FAIRINO's download page](https://fairino-doc-en.readthedocs.io/latest/download.html), then:
+You need Docker. URSim is downloaded by itself, always the same version. FAIRINO's SimMachine must be downloaded by hand: take the Docker version for your firmware from [FAIRINO's download page](https://fairino-doc-en.readthedocs.io/latest/download.html), then:
 
 ```bash
 sim/controllers.sh load ~/Downloads/SimMachine.zip 3.8.3
@@ -93,7 +93,7 @@ The delay from the hand has three parts: about 40 ms in the FR5, about 32 ms in 
 | While it stands still, it reports `program_state` 1, `robot_state` 1 and `motion_done` 1. In servo mode, the first two are 2 | An FR5 that moves, or works for another program, is refused at the start |
 | Its status has a counter that rises every 8 ms | A packet that is repeated does not count as fresh |
 | `cmdT` must equal the real sending period. With 12 ms and `cmdT` 0.008 the speed peaked at 109 instead of 18 deg/s | The driver passes the loop's own period |
-| Gaps of 16 to 24 ms make it ripple; 40 ms makes it stop | A single cycle more than 50 ms late is a fault |
+| **One command that is 9 ms late makes the arm brake hard.** It moved at 15 deg/s, and one command came 9 ms late, 24 times for each of two ways to go on. Beginning again from a standstill: it slowed down to 0 to 0.5 deg/s, and the largest change between two packets was 12 deg/s in the middle of all tries (7.5 to 15). Going on with the old speed: it slowed down to 1.5 to 7.5 deg/s, with a change of 10.5 (7.5 to 13.5) | The jerk comes from the FR5 itself and is about the same either way. The program takes the careful one: it begins again from a standstill, with its normal acceleration. More than 50 ms late is a fault. What the real FR5 does must be seen in phase 4 |
 | The status port serves one program at a time, and drops one that reads nothing for about 2 s | A thread reads it all the time. A second program gets a clear message |
 | `ServoJ` has 7 values in 3.7.8 and 8 in 3.8.3. Status packets differ too | The driver refuses an SDK for other firmware |
 | **There are two generations of FR5.** The 3.7.8 simulator is hardware V5.0, whose wrist offset d4 is 130 mm. V6.0 has 102 mm | Copying joint angles is not affected. The workspace check is, so the program finds out by asking the controller |

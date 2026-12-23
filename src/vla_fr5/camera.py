@@ -94,6 +94,18 @@ class UsbCamera(Camera):
             self._capture = None
 
 
+def read_picture(camera: Camera) -> Frame:
+    """The next picture. It does not trust the time from the driver: one in the future would make a
+    frozen camera look new for ever. That happens to a driver that uses `time.time()`."""
+    picture = camera.read()
+    if not picture.t <= time.monotonic():
+        raise DriverError(
+            "the driver of this camera gives a time that is no number or lies in the future. It "
+            "has to come from time.monotonic()"
+        )
+    return picture
+
+
 class Cameras:
     """Reads every camera in its own thread. Use as a context manager.
 
@@ -145,7 +157,7 @@ class Cameras:
         self._stack.__exit__(*exc)
 
     def _read(self, name: str, camera: Camera) -> None:
-        picture = camera.read()
+        picture = read_picture(camera)
         before = self._newest.get(name)
         # The sensor of a live camera is never without noise. A camera that repeats a picture to the
         # last bit is frozen, so it counts as silent.

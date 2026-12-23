@@ -90,6 +90,9 @@ class Device(ABC):
 
 
 class Leader(Device):
+    is_an_arm = True
+    """False for one that only plays movements from this program: a recording, or a model."""
+
     @abstractmethod
     def read(self) -> LeaderSample:
         """Return the newest reading at once, without waiting on the network."""

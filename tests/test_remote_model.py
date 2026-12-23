@@ -122,6 +122,14 @@ def test_a_model_for_another_robot_is_refused(servers, changes, reason, monkeypa
         model.connect()
 
 
+def test_a_model_cannot_make_old_pictures_count_as_new(servers, monkeypatch):
+    """How old a picture may be depends on how far the model predicts, and the server says that."""
+    monkeypatch.setattr("vla_fr5.remote_model.LONGEST_PREDICTION_S", 1.5)
+    model = client(servers)
+    with pytest.raises(DriverError, match=r"predicts 1.66667 s ahead. More than 1.5 s"):
+        model.connect()
+
+
 def test_an_extra_camera_on_the_robot_is_not_a_problem(servers):
     model = client(servers, cameras={**CAMERAS, "side": (48, 64)})
     model.connect()

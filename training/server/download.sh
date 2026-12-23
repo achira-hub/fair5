@@ -9,9 +9,20 @@ source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 mkdir -p "$VLA_STORAGE/models"
 [ -e models ] || ln -s "$VLA_STORAGE/models" models
 
+# The programs ask for these two by name only, and then use what is noted here as the main version.
+words() { # repository, version, files...
+    local repository=$1 version=$2
+    shift 2
+    .venv/bin/hf download "$repository" --revision "$version" "$@" || return 1
+    local notes="$HF_HOME/hub/models--${repository/\//--}/refs"
+    mkdir -p "$notes" && printf %s "$version" >"$notes/main"
+}
+
 # Small tokenizer files first, because these two need an accepted licence.
-if ! .venv/bin/hf download google/paligemma-3b-pt-224 --include '*.json' --include 'tokenizer.model' ||
-    ! .venv/bin/hf download nvidia/Cosmos-Reason2-2B --include '*.json' --include 'merges.txt'; then
+if ! words google/paligemma-3b-pt-224 35e4f46485b4d07967e7e9935bc3786aad50687c \
+    --include '*.json' --include 'tokenizer.model' ||
+    ! words nvidia/Cosmos-Reason2-2B 9ce19a195e423419c349abfc86fd07178b230561 \
+        --include '*.json' --include 'merges.txt'; then
     echo
     echo "This did not work. Did you do both of these?"
     echo "  1. Accept the licence on both pages, logged in to Hugging Face:"

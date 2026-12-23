@@ -343,11 +343,12 @@ def _run_trials(
         cameras.wait(1.5 * period)
         if time.monotonic() - stepped < 0.6 * period:
             continue
-        now = stepped = time.monotonic()
+        stepped = time.monotonic()
         if stop():
             screen.say("Stopping.")
             return 0
         s, pictures = session.control.snapshot(), cameras.newest()
+        now = time.monotonic()  # after them, so that nothing can seem to come from the future
         if s is None:  # only if the control process died while writing
             screen.say("Stopped: the control process sends no data.")
             return 1
@@ -389,10 +390,10 @@ def _blind(
     now: float, s: np.void, pictures: dict[str, Frame], max_age_s: float, gripper_age_s: float
 ) -> str:
     """Why the model does not see what is happening now, or an empty text."""
-    if not now - s["t"] <= MAX_SNAPSHOT_AGE_S:
+    if not 0 <= now - s["t"] <= MAX_SNAPSHOT_AGE_S:
         return "The control loop was silent."
     for name, picture in pictures.items():
-        if not now - picture.t <= max_age_s:
+        if not 0 <= now - picture.t <= max_age_s:
             return f"The {name} camera gave no new picture for {now - picture.t:.2f} s."
     if not gripper_age_s <= MAX_GRIPPER_AGE_S:  # the same limit as in a recording
         return (

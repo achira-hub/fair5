@@ -22,17 +22,21 @@ import http.client
 import importlib
 import io
 import logging
+import re
 import socket
 import struct
 import sys
 import threading
 import time
 import xmlrpc.client
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from .config import check_only_ours
 from .interfaces import Array, DriverError, Follower, FollowerSample
+from .kinematics import identify
 from .network import check_reachable
 
 log = logging.getLogger(__name__)
@@ -91,8 +95,10 @@ class _Transport(xmlrpc.client.Transport):
 
 
 def _load_sdk(sdk_path: str | None) -> Any:
-    if sdk_path and sdk_path not in sys.path:
-        sys.path.insert(0, sdk_path)
+    if sdk_path:  # it becomes a part of this program
+        check_only_ours(Path(sdk_path), *Path(sdk_path).glob("fairino/*"))
+        if sdk_path not in sys.path:
+            sys.path.insert(0, sdk_path)
     try:
         return importlib.import_module("fairino.Robot")
     except ImportError as e:
@@ -208,9 +214,13 @@ class _StatusLine:
         self._socket.close()
 
 
-def _version(text: str) -> tuple[int, ...]:
-    """'Robot:V3.8.3' or 'v3.8.3' as (3, 8, 3)."""
-    return tuple(int(x) for x in text.lower().rpartition("v")[2].split(".") if x.isdigit())
+def _version(text: str) -> tuple[int, int, int]:
+    """'Robot:V3.8.3', 'v3.8.3.1' or 'V3.8.3-1' as (3, 8, 3)."""
+    found = re.search(r"(\d+)\.(\d+)\.(\d+)", text)
+    if not found:
+        raise DriverError(f"it gives its version as '{text}', which this program cannot read")
+    first, second, third = found.groups()
+    return int(first), int(second), int(third)
 
 
 class Fr5Follower(Follower):
@@ -222,6 +232,8 @@ class Fr5Follower(Follower):
         self._status: _StatusLine | None = None
         self._period_s = 0.0
         self._details = ""
+        self._generation: str | None = None
+        self._newest: tuple[Any, float] | None = None
         self._sample: FollowerSample | None = None
 
     def connect(self) -> None:
@@ -249,14 +261,17 @@ class Fr5Follower(Follower):
         self._wait_for_status()
 
     def _check_version(self) -> None:
-        model, firmware, _control_box = self._ask("GetSoftwareVersion")
+        model, firmware, control_box = self._ask("GetSoftwareVersion")
         [[_sdk, made_for]] = self._ask("GetSDKVersion")
-        self._details = f"{model}, firmware {firmware}, SDK for {made_for}"
+        self._details = (
+            f"{model}, firmware {firmware}, control box {control_box}, SDK for {made_for}"
+        )
         log.info("FR5 %s", self._details)
-        if _version(firmware)[:3] != _version(made_for)[:3]:
+        if _version(firmware) != _version(made_for):
             raise DriverError(
                 f"its firmware is {firmware} but the SDK is for {made_for}. Commands and status "
-                f"packets differ between versions. Run: sim/fetch.sh {firmware.lstrip('vV')}"
+                "packets differ between versions. Run: sim/fetch.sh "
+                + ".".join(str(x) for x in _version(firmware))
             )
         if _version(firmware) >= OTHER_STATUS_FORMAT:
             raise DriverError(
@@ -277,7 +292,13 @@ class Fr5Follower(Follower):
         )
 
     def version(self) -> str:
-        return self._details
+        """Two FR5 with the same name can be of different generations, with other links."""
+        if self._generation is None:
+            try:
+                self._generation = identify(self.flange_mm)
+            except ValueError as e:
+                raise DriverError(str(e)) from e
+        return f"{self._details}, hardware {self._generation}"
 
     def _wait_for_status(self) -> None:
         deadline = time.monotonic() + FIRST_STATUS_TIMEOUT_S
@@ -306,8 +327,9 @@ class Fr5Follower(Follower):
         if self._status is None:
             raise DriverError("the FR5 is not connected")
         newest = self._status.newest()
-        if newest is None or (self._sample and self._sample.t == newest[1]):
+        if newest is None or newest is self._newest:
             return
+        self._newest = newest
         p, arrived = newest
         self._rpc.robot_state_pkg = p  # some SDK functions look at it
         self._sample = FollowerSample(
@@ -322,7 +344,7 @@ class Fr5Follower(Follower):
             busy=p.robot_state != STOPPED
             or p.program_state != STOPPED
             or 0 < p.softwareUpgradeState < 100  # 100 is finished, and below 0 it has failed
-            or not max(abs(v) for v in p.actual_qd) <= STANDING_DEG_S,
+            or not all(abs(v) <= STANDING_DEG_S for v in p.actual_qd),  # also if it is NaN
         )
 
     def joint_limits_deg(self) -> tuple[Array, Array]:

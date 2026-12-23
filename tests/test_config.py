@@ -1,10 +1,19 @@
+import grp
+import os
+import pwd
+from types import SimpleNamespace
+
 import pytest
 import yaml
 
+from vla_fr5 import config as config_module
 from vla_fr5 import drivers
-from vla_fr5.config import ConfigError, load_config
+from vla_fr5.bench.history import History
+from vla_fr5.config import ConfigError, check_only_ours, load_config
 from vla_fr5.dry_run import DryRunFollower, DryRunGripper
+from vla_fr5.fr5 import _load_sdk
 from vla_fr5.interfaces import Gripper
+from vla_fr5.store import append_line
 
 
 def test_default_file_is_complete_and_safe(config):
@@ -202,3 +211,66 @@ def test_a_real_follower_never_moves_on_a_mock_pedal(mock):
     config = load_config(overrides=["leader.driver=spy:SpyLeader", f"inputs.hold.driver={mock}"])
     with pytest.raises(ConfigError, match=r"inputs\.hold\.driver is a mock"):
         drivers.check_motion_setup(config)
+
+
+# --- files that decide what runs here and whether the FR5 may move
+
+
+@pytest.mark.parametrize("what", ["the file", "its folder"])
+def test_settings_that_other_users_can_change_are_refused(tmp_path, what):
+    """They name programs that this one starts."""
+    folder = tmp_path / "my settings"
+    folder.mkdir()
+    file = folder / "local.yaml"
+    file.write_text("motion: {max_speed_deg_s: 5}\n")
+    assert load_config(file).motion.max_speed_deg_s == 5
+    open_one = file if what == "the file" else folder
+    open_one.chmod(0o777)
+    with pytest.raises(ConfigError, match=f"chmod go-w '{open_one}'"):
+        load_config(file)
+    if what == "its folder":
+        folder.chmod(0o1777)  # like /tmp: others can only change what is theirs
+        assert load_config(file)
+
+
+def test_a_group_of_one_person_may_write(tmp_path, monkeypatch):
+    file = tmp_path / "local.yaml"
+    file.write_text("")
+    file.chmod(0o664)
+    me = pwd.getpwuid(os.getuid()).pw_name
+    for name, members, good in ((me, [], True), (me, ["someone"], False), ("students", [], False)):
+        group = SimpleNamespace(gr_name=name, gr_mem=members)
+        monkeypatch.setattr(grp, "getgrgid", lambda _, group=group: group)
+        if good:
+            check_only_ours(file)
+        else:
+            with pytest.raises(ConfigError, match="other users of this computer can change"):
+                check_only_ours(file)
+
+
+def test_files_of_another_user_are_refused(tmp_path, monkeypatch):
+    file = tmp_path / "local.yaml"
+    file.write_text("")
+    real = os.getuid()
+    monkeypatch.setattr(config_module, "PROJECT_ROOT", config_module.Path("/"))
+    monkeypatch.setattr(os, "getuid", lambda: real + 1)
+    with pytest.raises(ConfigError, match="belongs to another user"):
+        check_only_ours(file)
+
+
+def test_passed_tests_that_others_can_write_count_as_nothing(tmp_path):
+    file = tmp_path / "hardware_tests.jsonl"
+    append_line(file, {"test": "computer"})
+    assert not file.stat().st_mode & 0o022
+    file.chmod(0o666)
+    with pytest.raises(ConfigError, match="chmod go-w"):
+        History(file).lines()
+
+
+def test_an_sdk_that_others_can_change_is_not_loaded(tmp_path):
+    (tmp_path / "fairino").mkdir()
+    program = tmp_path / "fairino" / "Robot.py"
+    program.write_text("raise SystemExit('this ran')\n")
+    program.chmod(0o666)
+    with pytest.raises(ConfigError, match=r"Robot\.py"):
+        _load_sdk(str(tmp_path))

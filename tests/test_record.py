@@ -1,6 +1,7 @@
 """The whole `record` command: control process, cameras, gripper and dataset, with stand-ins."""
 
 import json
+import time
 from dataclasses import replace
 
 import numpy as np
@@ -123,6 +124,36 @@ def test_a_fault_while_recording_loses_only_that_episode(tmp_path):
     notes = (tmp_path / "blocks/meta/vla_fr5_episodes.jsonl").read_text().splitlines()
     assert len(notes) == 1
     assert (tmp_path / "log").read_text().split()[-1] == "close"
+
+
+@pytest.mark.parametrize("end", [QUIT, "stop"])
+def test_the_arms_stop_before_the_program_waits_for_a_save(tmp_path, monkeypatch, end):
+    """Making the video can take a minute. The UR3 must not stay loose, nor the FR5 follow."""
+    from vla_fr5.store import Store
+
+    log, save, arms_at_rest = tmp_path / "log", Store.save, []
+
+    def slow(store, *args):
+        end = time.monotonic() + 15
+        while (last := log.read_text().split()[-1]) != "close" and time.monotonic() < end:
+            time.sleep(0.05)
+        arms_at_rest.append(last == "close")
+        return save(store, *args)
+
+    monkeypatch.setattr(Store, "save", slow)
+    asked = []
+    code, text = run(
+        custom(with_mocks(load_config(overrides=SMALL)), log), tmp_path / "blocks",
+        ("Space: start", 2.4, START_STOP),
+        ("Recording", 1.8, START_STOP),
+        ("Did it succeed", 0, YES),
+        *([("Space: start", 0, QUIT)] if end == QUIT else []),
+        stop=lambda: end != QUIT and bool(asked),
+        watch=lambda moment, recorder: asked.append(1) if recorder.saving else None,
+    )  # fmt: skip
+    assert code == 0 and arms_at_rest == [True]
+    assert "Both arms have stopped" in text
+    assert len((tmp_path / "blocks/meta/vla_fr5_episodes.jsonl").read_text().splitlines()) == 1
 
 
 def test_stand_ins_and_real_devices_cannot_be_mixed(tmp_path):

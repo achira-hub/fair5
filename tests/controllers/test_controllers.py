@@ -100,10 +100,22 @@ def ur():
     rx.disconnect()
 
 
+@pytest.fixture(scope="module")
+def robots() -> dict[str, str]:
+    """What both robots say they are, as the hardware tests write it down."""
+    follower = Fr5Follower(FR5, SDK)
+    follower.connect()
+    try:
+        return {"UR3": Ur3Leader(UR3).version(), "FR5": follower.version()}
+    finally:
+        follower.close()
+
+
 @pytest.fixture(autouse=True)
-def _no_lock_for_simulated_robots(monkeypatch):
+def _no_lock_for_simulated_robots(monkeypatch, robots):
     """Only here, inside the sealed network. The real FR5 stays locked."""
     monkeypatch.setattr("vla_fr5.drivers.check_motion_lock", lambda *_: None)
+    monkeypatch.setattr("vla_fr5.gate.tested_robots", lambda: robots)
 
 
 @pytest.fixture(autouse=True)
@@ -356,6 +368,43 @@ def test_fr5_send_gives_up_quickly_when_the_line_is_silent(bench, relay_to):
         robot.servo_send(READY)
     assert time.monotonic() - began < 0.06
     robot.close()
+
+
+def test_after_one_late_command_the_fr5_brakes_by_itself(fr5):
+    """So the jerk does not come from this program, which then begins again from a standstill."""
+    dt, speed, accel = 0.008, 15.0, 50.0
+
+    def swing(way: int, begin_again: bool) -> tuple[float, float]:
+        """J1 turns, and one command comes 9 ms late. Returns the slowest speed after that, and the
+        largest change of speed between two packets."""
+        start = fr5.read().q_deg.copy()
+        packets: dict[int, tuple[float, float]] = {}
+        v = pos = 0.0
+        fr5.servo_start(dt)
+        due = began = time.monotonic()
+        for i in range(125):
+            if i == 55:
+                due += 0.009
+                v = 0.0 if begin_again else v
+                began = due
+            v += np.clip((speed if i < 80 else 0.0) - v, -accel * dt, accel * dt)
+            pos += v * dt
+            while time.monotonic() < due:
+                if newest := fr5._status.newest():
+                    packets[newest[0].frame_cnt] = (newest[1], way * newest[0].actual_qd[0])
+                time.sleep(0.0003)
+            fr5.servo_send(start + [way * pos, 0, 0, 0, 0, 0])
+            due += dt
+        time.sleep(0.1)
+        fr5.servo_end()
+        rows = np.array(list(packets.values()))
+        near = rows[(rows[:, 0] > began - 0.02) & (rows[:, 0] < began + 0.12), 1]
+        return near.min(), np.abs(np.diff(near)).max()
+
+    tries = [(swing(1, True), swing(-1, False)) for _ in range(3)]
+    again, kept = np.median(np.array(tries), axis=0)
+    assert again[0] < 2 and kept[0] < 10, tries  # of 15 deg/s
+    assert again[1] < 1.1 * speed and kept[1] > 0.4 * speed, tries
 
 
 def test_fr5_that_moves_for_another_program_is_seen_as_busy(bench, fr5):
@@ -924,7 +973,7 @@ def test_release_slows_down_and_a_new_press_follows_again(bench):
 
 
 def test_ur3_silence_stops_the_fr5_smoothly(bench, relay_to):
-    address, relay = relay_to(UR3, 30004)
+    address, relay = relay_to(UR3, 30004, 29999)
     with Teleop(leader__ip=address) as teleop:
         teleop.move_hand()
         teleop.follow_for(2)

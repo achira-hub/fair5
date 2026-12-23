@@ -91,7 +91,7 @@ def test_each_packet_has_its_arrival_time(line):
 
 
 def test_joined_packets_never_share_an_arrival_time(line, monkeypatch):
-    """The driver takes a reading with the same time for one it has seen already."""
+    """Somebody who looks twice at one time would see two different readings."""
     reader, _ = line
     find = reader._next_packet
     monkeypatch.setattr(reader, "_next_packet", lambda: time.sleep(0.01) or find())
@@ -120,9 +120,17 @@ def test_packets_too_short_for_the_sdk_are_reported(line):
         send(body + sum(body).to_bytes(2, "little"))
 
 
-@pytest.mark.parametrize("text", ["Robot:V3.8.3", "v3.8.3", "V3.8.3"])
+@pytest.mark.parametrize(
+    "text", ["Robot:V3.8.3", "v3.8.3", "V3.8.3", "V3.8.3.1", "V3.8.3-1", "Robot:V3.8.3-rev2"]
+)
 def test_versions_are_understood(text):
     assert _version(text) == (3, 8, 3)
+
+
+@pytest.mark.parametrize("text", ["", "V3.8", "unknown", "V3.x.3"])
+def test_a_version_that_cannot_be_read_is_refused(text):
+    with pytest.raises(DriverError, match="cannot read"):
+        _version(text)
 
 
 @pytest.mark.parametrize("backlog", [1, 9000])

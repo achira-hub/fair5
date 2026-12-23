@@ -26,7 +26,7 @@ import numpy as np
 
 from . import drivers
 from .config import Config, ConfigError
-from .interfaces import Array, Button, Device, DriverError
+from .interfaces import Array, Button, Device, DriverError, Follower, Leader
 from .kinematics import DEFAULT_GENERATION, identify
 from .loop import SNAPSHOT, ControlLoop
 from .mapping import JointLimits
@@ -51,6 +51,11 @@ class ControlProcess:
         if enable_motion:  # the last door, also for a script that does not use the commands
             drivers.check_motion_lock(config, True)
             drivers.check_motion_setup(config)
+        tested = None
+        if enable_motion and not drivers.is_mock(config.follower.driver):
+            from . import gate  # it knows the tests, and those use this module
+
+            tested = gate.tested_robots()
         # "spawn" starts clean. "fork" would copy camera and encoder threads in a broken state.
         ctx = mp.get_context("spawn")
         self._snapshot = SharedRecord(ctx, SNAPSHOT)
@@ -71,6 +76,7 @@ class ControlProcess:
             args=(
                 config,
                 enable_motion,
+                tested,
                 self._snapshot,
                 self._targets,
                 guide_period_s,
@@ -180,6 +186,16 @@ def _details(device: Device) -> str:
         return f"unknown: {e}"
 
 
+def _check_robot(name: str, device: Leader | Follower, tested: dict[str, str]) -> None:
+    """Somebody may have connected another robot since the tests, or changed its firmware."""
+    version, before = device.version(), tested.get(name)
+    if not version or version != before:
+        raise DriverError(
+            f"this {name} is not the one that was tested. Tested: {before or 'none'}. Connected: "
+            f'{version or "unknown"}. Nothing has moved. Test again, from "Connections" on'
+        )
+
+
 def _log_without_waiting() -> Callable[[], None]:
     """Messages go to a thread that writes them. If the terminal is paused, writing waits for it,
     and the control loop must never do that. Returns how to finish."""
@@ -197,8 +213,10 @@ def _log_without_waiting() -> Callable[[], None]:
 
 
 def _run(
-    config, enable_motion, snapshot, targets, guide_period_s, stop, halt, resets, errors, details
-) -> None:
+    config, enable_motion, tested, snapshot, targets, guide_period_s, stop, halt, resets, errors,
+    details,
+) -> None:  # fmt: skip
+    """`tested`: the robots that may move, by their versions. None if nothing real can move."""
     # Ctrl+C reaches every process in the terminal. The parent turns it into an orderly stop.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     # The others mean "stop" too. Closing the terminal window sends SIGHUP to every process in it.
@@ -243,6 +261,10 @@ def _run(
                 device.connect()
                 if device is leader:  # now, because this may freeze the threads as well
                     leader_details = _details(leader)
+                    if tested is not None and leader.is_an_arm:
+                        _check_robot("UR3", leader, tested)
+            if tested is not None:
+                _check_robot("FR5", follower, tested)
             generation, unknown = DEFAULT_GENERATION, ""
             try:
                 generation = identify(follower.flange_mm)

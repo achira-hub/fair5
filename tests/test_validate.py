@@ -70,6 +70,10 @@ def slow_pace(e):
     return replace(e, time_s=START + (e.time_s - START) * 1.2)
 
 
+def camera_of_the_future(e):
+    return replace(e, ages_s={**e.ages_s, "wrist": e.ages_s["wrist"] - 1.8e9})
+
+
 def silent_camera(e):
     age = e.ages_s["wrist"].copy()
     age[50:60] = 0.02 + np.arange(10) / FPS
@@ -80,6 +84,7 @@ ERRORS = {
     "there is a hole of 13": hole,
     "25.0 steps a second instead of 30": slow_pace,
     "wrist camera was silent for 0.32 s": silent_camera,
+    "times of the wrist camera lie in the future": camera_of_the_future,
     "missing or infinite": lambda e: changed(e, "action", 10, 3, np.nan),
     "command is 5.0 deg outside the range of J6": lambda e: changed(e, "action", 9, 5, 175.0),
     "FR5 is 2.0 deg outside the range of J1": lambda e: changed(e, "state", 9, 0, -172.0),

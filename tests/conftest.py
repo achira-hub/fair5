@@ -36,8 +36,12 @@ def no_settings_of_this_computer(tmp_path, monkeypatch):
 @pytest.fixture(autouse=True)
 def spies_are_no_robots(monkeypatch):
     """Phase 4 locks every follower that is not a stand-in. The spies of these tests are none."""
-    from vla_fr5 import drivers
+    from spy import VERSION
 
+    from vla_fr5 import drivers, gate
+
+    # As if the page had tested them.
+    monkeypatch.setattr(gate, "tested_robots", lambda: {"UR3": VERSION, "FR5": VERSION})
     lock = drivers.check_motion_lock
 
     def check(config: Config, enable_motion: bool) -> None:

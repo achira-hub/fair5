@@ -116,7 +116,7 @@ export function trialsPage(main) {
     body.replaceChildren(
       h("table", {}, h("tr", {}, h("th", {}, "Model"), h("th", { class: "n" }, "Worked"), h("th", { style: { width: "55%" } }, "0% to 100%")),
         groups.map((g) => h("tr", {}, h("td", {}, h("b", {}, g.name)), h("td", { class: "n" }, `${g.good} of ${g.count}`, g.not_counted ? h("div", { class: "quiet small" }, `${g.not_counted} not counted`) : ""), h("td", {}, h("div", { class: "range", title: g.text }, h("i", { style: { left: `${g.low * 100}%`, width: `${(g.high - g.low) * 100}%` } }), h("b", { style: { left: `${g.share * 100}%` } })), h("span", { class: "quiet small" }, `${fixed(g.share * 100, 0)}%, true rate between ${fixed(g.low * 100, 0)}% and ${fixed(g.high * 100, 0)}%`))))),
-      compared.length ? h("div", { class: "lead" }, compared.map((t) => h("p", { class: t.startsWith("WARNING") ? "notice bad" : "notice" }, t))) : "",
+      compared.length ? h("div", { class: "lead" }, compared.map((t) => h("p", { class: t.includes("WARNING") ? "notice bad" : "notice" }, t))) : "",
       ...groups.map((g) => h("details", {}, h("summary", {}, `Every trial of ${g.name}`), h("table", {}, h("tr", {}, ["Trial", "Task", "Worked", "Seconds", "Why it ended"].map((x) => h("th", {}, x))), g.trials.map((t) => h("tr", {}, h("td", {}, t.trial), h("td", {}, t.task), h("td", {}, t.success ? "yes" : "no"), h("td", {}, fixed(t.seconds)), h("td", { class: "quiet" }, t.ended)))))));
   }).catch((e) => body.replaceChildren(fail(e)));
   return {};

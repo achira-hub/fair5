@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from . import drivers
+from .camera import read_picture
 from .config import Config
 from .dry_run import DryRunGripper
 from .interfaces import (
@@ -271,10 +272,10 @@ def _fr5_details(
 def _camera(report: Report, name: str, camera: Camera, config: Config) -> None:
     wanted = config.cameras[name]
     try:
-        first = camera.read()
+        first = read_picture(camera)
         frames = [first]
         while frames[-1].t - first.t < CAMERA_TEST_S:
-            frames.append(camera.read())
+            frames.append(read_picture(camera))
     except DriverError as e:
         report.add(f"camera {name}", FAILED, str(e))
         return
