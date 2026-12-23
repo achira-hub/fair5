@@ -1,0 +1,204 @@
+import pytest
+import yaml
+
+from vla_fr5 import drivers
+from vla_fr5.config import ConfigError, load_config
+from vla_fr5.dry_run import DryRunFollower, DryRunGripper
+from vla_fr5.interfaces import Gripper
+
+
+def test_default_file_is_complete_and_safe(config):
+    assert config.motion.max_speed_deg_s == 10
+    assert config.safety.align_tolerance_deg == 3
+    assert config.limits.high_deg[2] == 160
+    assert config.leader.ip is None and config.follower.ip is None
+
+
+def test_ip_addresses_can_be_set_by_file_and_by_command_line(tmp_path):
+    mine = tmp_path / "local.yaml"
+    mine.write_text("leader: {ip: 10.0.0.5}\nfollower: {ip: 10.0.0.6}\n")
+    config = load_config(mine, ["follower.ip=10.0.0.7"])
+    assert (config.leader.ip, config.follower.ip) == ("10.0.0.5", "10.0.0.7")
+
+
+def test_any_tasks_and_any_cameras(tmp_path):
+    mine = tmp_path / "local.yaml"
+    camera = {"driver": "mock", "width": 320, "height": 240, "fps": 15, "options": {}}
+    mine.write_text(yaml.safe_dump({"tasks": ["fold it", "pour it"], "cameras": {"side": camera}}))
+    config = load_config(mine)
+    assert config.tasks == ("fold it", "pour it")
+    assert list(config.cameras) == ["side"]
+
+
+@pytest.mark.parametrize(
+    ("override", "message"),
+    [
+        ("motion.max_sped_deg_s=5", "unknown setting 'motion.max_sped_deg_s'"),
+        ("motion.max_speed_deg_s=61", "at most 60"),
+        ("motion.max_speed_deg_s=0", "above 0"),
+        ("motion.max_tool_speed_mm_s=1001", "at most 1000"),
+        ("motion.max_speed_deg_s=.nan", "must be a number"),
+        ("motion.max_speed_deg_s=fast", "must be a number"),
+        ("motion.max_accel_deg_s2=301", "at most 300"),
+        ("motion.fault_decel_deg_s2=40", "at least motion.max_accel_deg_s2"),
+        ("motion.rate_hz=500", "62.5 to 125"),
+        ("motion.joints=[]", "joints from 1 to 6"),
+        ("motion.joints=[0]", "joints from 1 to 6"),
+        ("motion.joints=[6, 7]", "joints from 1 to 6"),
+        ("motion.joints=[6, 6]", "each once"),
+        ("motion.joints=6", "must be a list"),
+        ("safety.align_tolerance_deg=6", "at most 5"),
+        ("safety.leader_max_age_s=1", "at most 0.1"),
+        ("safety.max_tracking_error_deg=90", "at most 15"),
+        ("mapping.sign=[1,1,1,1,1,0]", "1 or -1"),
+        ("mapping.sign=[1,1,1]", "needs 6 values"),
+        ("limits.margin_deg=-1", "negative"),
+        ("limits.margin_deg=170", "no usable range"),
+        ("inputs.gripper.behaviour=sometimes", "must be one of"),
+        ("workspace.enabled=1", "must be bool"),
+        ("tasks=[]", "at least one"),
+        ("leader", "name=value"),
+    ],
+)
+def test_bad_settings_are_refused_by_name(override, message):
+    with pytest.raises(ConfigError, match=message):
+        load_config(overrides=[override])
+
+
+def test_same_ip_for_both_arms_is_refused():
+    with pytest.raises(ConfigError, match="the same"):
+        load_config(overrides=["leader.ip=10.0.0.5", "follower.ip=10.0.0.5"])
+
+
+def test_any_gripper_class_can_be_plugged_in(tmp_path):
+    config = load_config(
+        overrides=["gripper.driver=spy:SpyGripper", f"gripper.options.log={tmp_path / 'log'}"]
+    )
+    gripper = drivers.make_gripper(config, enable_motion=True)
+    assert isinstance(gripper, Gripper)
+    assert type(gripper).__name__ == "SpyGripper"
+
+
+@pytest.mark.parametrize(
+    ("override", "message"),
+    [
+        ("gripper.driver=nonsense", "unknown driver 'nonsense'"),
+        ("gripper.driver=no_such_module:Thing", "cannot load"),
+        ("gripper.driver=vla_fr5.mocks:MockCamera", "is not a Gripper"),
+        ("gripper.options.colour=red", "wrong options"),
+    ],
+)
+def test_bad_drivers_are_explained(override, message):
+    with pytest.raises(ConfigError, match=message):
+        drivers.make_gripper(load_config(overrides=[override]), enable_motion=False)
+
+
+def test_real_arm_without_an_ip_is_refused(config):
+    with pytest.raises(ConfigError, match=r"leader\.ip is not set|arrives in"):
+        drivers.make_leader(config)
+
+
+def test_motion_is_off_unless_asked_for(config):
+    config = drivers.with_mocks(config)
+    assert isinstance(drivers.make_follower(config, enable_motion=False), DryRunFollower)
+    assert isinstance(drivers.make_gripper(config, enable_motion=False), DryRunGripper)
+    assert not isinstance(drivers.make_follower(config, enable_motion=True), DryRunFollower)
+
+
+def test_a_script_does_not_get_a_real_fr5_past_the_lock():
+    config = load_config(overrides=["follower.ip=192.0.2.1"])
+    with pytest.raises(ConfigError, match="Phase 4"):
+        drivers.make_follower(config, enable_motion=True)
+
+
+def test_a_real_ur3_is_not_set_loose_before_its_weight_is_known():
+    def make(*overrides):
+        return drivers.make_freedrive(load_config(overrides=["leader.ip=192.0.2.1", *overrides]))
+
+    with pytest.raises(ConfigError, match="payload_kg"):
+        make()
+    with pytest.raises(ConfigError, match="payload_cog_m"):
+        make("leader.payload_kg=0.4")
+    assert make("leader.payload_kg=0")
+    assert make("leader.payload_kg=0.4", "leader.payload_cog_m=[0,0,0.03]")
+
+
+@pytest.mark.parametrize(
+    ("override", "text"),
+    [
+        ("motion.max_accel_deg_s2=20", "to stop"),
+        ("motion.max_speed_deg_s=60", "to stop"),
+        ("safety.max_servo_queue=11", "1 to 10"),
+        ("safety.deadline_max_misses=21", "0 to 20"),
+        ("safety.max_leader_gap_deg=31", "at most 30"),
+        ("safety.hold_max_age_s=0.21", "at most 0.2"),
+        ("safety.follower_max_age_s=0.21", "at most 0.2"),
+        ("safety.deadline_hard_s=0.11", "at most 0.1"),
+        ("leader.payload_cog_m=[0,0,30]", "metres"),
+        ("leader.payload_kg=3.5", "0 to 3"),
+        ("leader.payload_kg=-1", "0 to 3"),
+        ("motion.fault_decel_deg_s2=301", "at most 300"),
+        ("motion.smoothing_cutoff_hz=-1", "not be negative"),
+        ("motion.settle_s=3", "0 to 2"),
+        ("safety.deadline_miss_s=0.06", "at most 0.05"),
+        ("safety.max_leader_gap_deg=2", "larger than safety.align_tolerance_deg"),
+        ("workspace.min_mm=[0,0,2000]", "below workspace.max_mm"),
+        ("workspace={no_tool: true, tool_offset_mm: [0,0,9]}", "gives the length of a tool"),
+        ("model.max_gap_deg=31", "at most 30"),
+        ("dataset.fps=61", "1 to 60"),
+        ("dataset.max_episode_s=0", "above 0"),
+        ("dataset.max_picture_age_s=0.6", "at most 0.5"),
+        ("cameras.wrist.fps=0", "must be > 0"),
+        ("cameras.wrist.fps=29.5", "whole number"),
+        ("tasks=[' ']", "an instruction is empty"),
+        ("tasks=[a, a]", "listed twice"),
+        ("motion=5", "must hold named settings"),
+        ("cameras=5", "must hold named settings"),
+    ],
+)
+def test_settings_that_weaken_the_safety_too_much_are_refused(override, text):
+    with pytest.raises(ConfigError, match=text):
+        load_config(overrides=[override])
+
+
+def test_the_name_of_a_camera_is_a_plain_word(tmp_path):
+    camera = {"driver": "mock", "width": 320, "height": 240, "fps": 15, "options": {}}
+    for cameras, message in (
+        ({"my camera": camera}, "must be a plain name"),
+        ({"wrist": {**camera, "zoom": 2}}, r"unknown setting 'cameras.wrist.zoom'"),
+        ({"wrist": {"driver": "mock"}}, r"missing setting 'cameras.wrist.width'"),
+    ):
+        (tmp_path / "local.yaml").write_text(yaml.safe_dump({"cameras": cameras}))
+        with pytest.raises(ConfigError, match=message):
+            load_config(tmp_path / "local.yaml")
+
+
+def test_a_file_that_holds_no_settings_is_refused(tmp_path):
+    (tmp_path / "local.yaml").write_text("- just\n- a list\n")
+    with pytest.raises(ConfigError, match="must hold named settings"):
+        load_config(tmp_path / "local.yaml")
+
+
+def test_an_old_mapping_never_undoes_the_calibration(tmp_path):
+    calibration, mine = tmp_path / "calibration.yaml", tmp_path / "local.yaml"
+    calibration.write_text("mapping: {calibrated: today}\n")
+    mine.write_text("mapping: {sign: [1, 1, 1, 1, 1, 1]}\n")
+    with pytest.raises(ConfigError, match="mapping is also set"):
+        load_config(mine, (), calibration)
+    with pytest.raises(ConfigError, match="mapping is also set"):
+        load_config(None, ["mapping.calibrated=never"], calibration)
+
+
+def test_a_section_that_is_written_twice_is_refused(tmp_path):
+    """YAML would keep only the last one, without a word."""
+    file = tmp_path / "local.yaml"
+    file.write_text("safety: {hold_max_age_s: 0.1}\nmotion: {}\nsafety: {hold_max_age_s: 0.05}\n")
+    with pytest.raises(ConfigError, match="'safety' is written twice"):
+        load_config(file)
+
+
+@pytest.mark.parametrize("mock", ["mock", "vla_fr5.mocks:MockButton"])
+def test_a_real_follower_never_moves_on_a_mock_pedal(mock):
+    config = load_config(overrides=["leader.driver=spy:SpyLeader", f"inputs.hold.driver={mock}"])
+    with pytest.raises(ConfigError, match=r"inputs\.hold\.driver is a mock"):
+        drivers.check_motion_setup(config)

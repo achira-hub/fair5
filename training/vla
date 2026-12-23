@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# The one command of this folder. Without anything behind it, it shows what to do next.
+#   ./vla setup      install everything (once)
+#   ./vla download   download both models (once)
+#   ./vla status     what is ready, how the training goes, what comes next
+#   ./vla train pi05 /path/to/recording
+#   ./vla --help     all commands
+# Whatever needs a GPU goes into the Slurm queue by itself, if this computer has one.
+set -euo pipefail
+
+cd_hint="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+if [ "$(pwd -P)" != "$cd_hint" ]; then
+    echo "First go to the training folder: cd \"$cd_hint\""
+    exit 1
+fi
+
+case "${1:-}" in
+    setup | download | info)
+        script="$1"
+        shift
+        exec bash "server/$script.sh" "$@"
+        ;;
+esac
+if [ ! -x .venv/bin/vla-fr5-train ]; then
+    echo "Not installed yet. Next: ./vla setup"
+    exit 1
+fi
+source server/env.sh
+
+needs_gpu=no
+case "${1:-}" in train | selftest | probe | evaluate | serve) needs_gpu=yes ;; esac
+for word in "$@"; do
+    case "$word" in -h | --help) needs_gpu=no ;; esac
+done
+if [ "$needs_gpu" = no ]; then exec .venv/bin/vla-fr5-train "$@"; fi
+
+# Mistakes show now, and not after hours in the queue. For `train`, this also prepares the data.
+code=0
+VLA_ONLY_CHECK=1 .venv/bin/vla-fr5-train "$@" || code=$?
+if [ "$code" = 3 ]; then exit 0; fi # there is nothing left to do
+if [ "$code" != 0 ]; then exit "$code"; fi
+
+# No Slurm here, or already inside a job: run it now.
+if ! command -v sbatch >/dev/null || [ -n "${SLURM_JOB_ID:-}" ]; then
+    if [ -z "${SLURM_JOB_ID:-}${TMUX:-}${STY:-}" ]; then
+        echo "This runs in this window, and stops when you close it or log out. To prevent that, press"
+        echo "Ctrl+C, type tmux, and give the same command again."
+    fi
+    exec bash server/run.sh "$@"
+fi
+
+mkdir -p logs
+if ! job="$(sbatch --parsable --job-name="$1" server/run.sh "$@")"; then
+    echo
+    echo "The queue refused the job. Most universities need a queue or project name:"
+    echo "write them at the top of server/run.sh. ./vla info shows the GPU queues here."
+    exit 1
+fi
+job="${job%%;*}"
+echo
+echo "Job $job is in the queue. You can log out, it goes on."
+echo "  How it goes:  ./vla status"
+echo "  Its output:   tail -n +1 -F logs/$1-$job.log"
+echo "  Cancel it:    scancel $job"
+if [ "$1" = serve ]; then echo "The output also shows the command for the robot computer."; fi

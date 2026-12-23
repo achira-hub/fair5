@@ -1,0 +1,106 @@
+# First connection to the real robots (Phase 3)
+
+In this phase the program sends no motion command to the FR5. You move both arms by hand.
+
+> **The UR3 can sink.** In the test **Rehearsal without motion**, the program makes the UR3 loose, and the page says so before. Hold the arm before you press the button. In **Joint by joint** and **Calibration** the program only reads. There you make the UR3 loose yourself, with the freedrive button on the back of its pendant. Hold the arm then too.
+
+You do everything on a page in the browser. It tells you what to do, step by step, and remembers what is done.
+
+## Practise first, without robots
+
+```bash
+uv sync --extra dataset --extra robots
+```
+
+```bash
+uv run vla-fr5 web --mock
+```
+
+The page opens in your browser. At the bottom are two made-up arms with sliders, a pedal, emergency stops and cables. Do every test once with them. Then nothing will surprise you beside the real robots. Ctrl+C in the terminal ends the page.
+
+## Before you start with the robots
+
+Read these from the pendants:
+
+- FR5 firmware version. It must be 3.7.6 to 3.9.4. The program was tested with 3.7.8 and 3.8.3. If yours is outside this range, do not update anything yet: decide together with whoever maintains this program.
+- The weight and centre of gravity of anything mounted on the UR3 flange. If nothing is mounted, the weight is 0. The program does not make the UR3 loose before you have entered it.
+
+**Safety checklist**
+
+- [ ] Both emergency stops work and are within reach. Test them.
+- [ ] Nobody stands within reach of either arm.
+- [ ] On the FR5 pendant: joint limits, speed limit and collision detection are set, and tool 0 and workpiece 0 are selected.
+- [ ] The payload is set correctly on **both** robots. With a wrong payload, an arm can sink or drift by itself as soon as hand-guiding is switched on.
+- [ ] Hold the arm before you switch on hand-guiding.
+- [ ] No program that you need is running on the UR3. The rehearsal ends it.
+- [ ] No other program is connected to the FR5. It serves only one.
+- [ ] The automatic sleep of this computer is switched off.
+
+## 1. Connect the cables
+
+Both robots must be reachable by cable from this PC. The FR5 leaves the factory as `192.168.58.2`, so the PC needs an address such as `192.168.58.100` on that cable.
+
+Switch both robots on. On the UR3 pendant, confirm the safety configuration and release the brakes.
+
+**On Linux, your user must be allowed to use cameras and serial devices** (many pedals and grippers). Do this once, then log out and in again:
+
+```bash
+sudo usermod -aG video,dialout $USER
+```
+
+## 2. Get the FR5 software
+
+Use your own firmware version in place of `3.8.3`:
+
+```bash
+sim/fetch.sh 3.8.3
+```
+
+## 3. Enter your settings
+
+```bash
+uv run vla-fr5 web
+```
+
+Open **Settings** on the page. Enter the addresses of both robots, the folder of the FR5 software, and the weight on the UR3 flange. Press **Save the settings**. **The weight on the UR3 flange must be right**, also when it is 0: with a wrong one, the arm sinks or rises as soon as it is loose. The settings are kept in `config/local.yaml`. The file before it is kept as `config/local.before.yaml`.
+
+You need the fields under **Protect the table** only before the first motion.
+
+## 4. Do the tests, from top to bottom
+
+The page always names the next one. Each test says what it needs, and ends with a clear result.
+
+| Test | What you do | It finds |
+|---|---|---|
+| Connections | Press the pedal and the gripper input while it measures | A wrong address, cable or version, and data that comes too slowly |
+| This computer | Wait 20 seconds | A computer that is too slow to steer the FR5 |
+| Robot state | Compare the numbers with both pendants | Swapped or wrong angles |
+| Joint by joint | Turn each joint by hand | Joints in the wrong order |
+| Calibration | Bring both arms into the same pose, three times. In each pose, every joint must be at least 15 degrees away from both others | The sign and offset of every joint. The third pose checks the first two |
+| Cameras | Cover one camera after the other | Swapped cameras, and later a camera that was moved |
+| Stops and cables | Press both emergency stops, and pull out each cable. Pull out the pedal's cable **while you press the pedal**: only that shows the dangerous case | A stop or a lost cable that the program does not notice |
+| Rehearsal without motion | Hold the UR3 and steer as you will later. Move all six joints | Everything that goes wrong only while moving. The FR5 gets no command. A faint arm shows where it would be |
+
+- **Only a pedal with a cable.** When a pedal by radio dies while you press it, this computer goes on seeing "pressed". The program cannot notice that.
+- **Keep the page open that you started a test on.** If you close it, the test stops, even if the page is open in a second tab.
+- **No pedal yet?** In the rehearsal, the page shows a button to hold instead. This button can never move the real FR5. "Stops and cables" needs the real pedal.
+- **No cameras or gripper yet?** Leave them for later. The page shows them as stand-ins, and never as tested.
+- **Nothing happened when you pressed a stop or pulled a cable?** Press **I did it, and nothing happened here**. The test then fails, and that is right: a stop that the program does not notice is dangerous.
+- **"Not complete"** means that a part was left out. The result names it.
+- **Something failed?** The result says what to look at. Correct it and press **Do it again**.
+- **A small clock beside a test** means that a setting has changed since then, so the test must be done again.
+
+For most joints, sign +1 and offset 0 are expected in the calibration. For any other result, the program asks you to look at that joint again before it saves.
+
+**You exchanged something later?** A robot, gripper, tool, pedal or cable, or you moved a base? Enter it on the **Settings** page under **You have exchanged something**. Every test is then open again. The program notices another robot model, firmware or computer by itself, but not another robot of the same kind.
+
+## If the UR3 goes into a protective stop
+
+This is intended when the program dies or loses the connection during hand-guiding. Wait 5 seconds, make sure the area is safe, and unlock it on the pendant.
+
+## What to send back
+
+- The file `config/hardware_tests.jsonl`. It holds every result
+- Anything that surprised you
+
+Phase 4, the first motion of the FR5, starts only after you approve it. Its steps are in [FIRST_MOTION.md](FIRST_MOTION.md).

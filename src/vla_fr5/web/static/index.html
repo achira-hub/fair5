@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Robot bench</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<header id="top">
+  <a class="name" href="#/">Robot bench</a>
+  <p id="mode" role="status"></p>
+  <button id="stop" type="button" disabled>Stop the test <kbd>Esc</kbd></button>
+</header>
+<nav id="path" aria-label="Tests"></nav>
+<main id="main" tabindex="-1"></main>
+<aside id="practice" hidden aria-label="Practice arms"></aside>
+<div id="lost" role="alert" hidden>
+  <p>The page has lost the program. A test that moves the FR5 stops by itself.</p>
+  <p>Look at the terminal in which you started it. The page comes back when the program runs again.</p>
+</div>
+</body>
+</html>

@@ -1,0 +1,717 @@
+"""The hardware tests, done by a made-up person with the practice arms."""
+
+import re
+import time
+from dataclasses import replace
+
+import numpy as np
+import pytest
+from made_up_person import Person, bench, hold, put
+
+from vla_fr5.bench import motion, safety, setup, tests
+from vla_fr5.bench.history import History
+from vla_fr5.bench.paths import back_and_forth, travel_s
+from vla_fr5.config import ConfigError, load_config
+from vla_fr5.practice import Panel, with_screen_pedal
+from vla_fr5.replay import ReplayError
+from vla_fr5.web.jobs import attempt
+
+
+def test_connections(tmp_path):
+    b, panel = bench(tmp_path, seconds=1)
+    # A computer that runs many tests at once has gaps, which are not the subject here.
+    slack = replace(b.config.safety, leader_max_age_s=0.1, follower_max_age_s=0.2)
+    b = replace(b, config=replace(b.config, safety=slack))
+
+    def press(p):
+        for _ in range(3):
+            put(pedal=1, squeeze=1)(p)
+            put(pedal=0, squeeze=0)(p)
+
+    person = Person(panel, [("Press and release", press)])
+    assert setup.connections(b, person).status == "ok", person.results
+    assert (
+        person.status("UR3") == person.status("FR5 data") == person.status("camera wrist") == "ok"
+    )
+
+
+def test_a_robot_that_is_not_there(tmp_path):
+    b, panel = bench(tmp_path, seconds=0.3)
+    panel["fr5_cable"] = 0
+    person = Person(panel, [])
+    verdict = setup.connections(b, person)
+    assert verdict.status == "fail" and "FR5" in verdict.summary
+    assert person.status("UR3") == "ok"
+
+
+def test_computer(tmp_path):
+    b, panel = bench(tmp_path, seconds=1.5)
+    person = Person(panel, [])
+    verdict = setup.computer(b, person)
+    assert person.status("Rate") == "ok" and len(verdict.data["late_ms"]) > 50
+
+
+@pytest.mark.parametrize(("answer", "status"), [("same", "ok"), ("different", "fail")])
+def test_state(tmp_path, answer, status):
+    b, panel = bench(tmp_path)
+    person = Person(panel, [("Compare", answer)])
+    assert setup.state(b, person).status == status
+    assert set(person.seen) >= {"ur3", "fr5", "arms"}
+
+
+def test_state_shows_a_stop(tmp_path):
+    b, panel = bench(tmp_path)
+    panel["fr5_stop"] = 1
+    person = Person(panel, [("Compare", "end")])
+    assert setup.state(b, person).status == "fail"
+    assert "emergency stop" in person.text("FR5 state")
+
+
+def turn_joint(person):
+    arm, j = re.search(r"joint (\d) of the (\w+)", person.titles[-1]).group(2, 1)
+    now = person.panel.arm(arm.lower())
+    now[int(j) - 1] += 20
+    person.turn(arm.lower(), now, 0.2)
+
+
+def test_joint_by_joint(tmp_path):
+    b, panel = bench(tmp_path, arms=[])
+    person = Person(panel, [("Turn joint", turn_joint)])
+    assert setup.joints(b, person).status == "ok"
+    assert len(person.results) == 12
+
+
+def test_a_joint_that_is_another_one(tmp_path):
+    b, panel = bench(tmp_path, arms=["ur3"])
+
+    def wrong(person):
+        now = person.panel.arm("ur3")
+        now[4] += 20
+        person.turn("ur3", now, 0.2)
+
+    rules = [("Turn joint 4", wrong), ("Turn joint", "skip"), ("sees joint 5", "sure")]
+    person = Person(panel, rules)
+    assert setup.joints(b, person).status == "fail"
+    assert "saw J5" in person.text("UR3 J4")
+
+
+READY = np.array([0.0, -90, 90, -90, -90, 0])
+
+
+def test_calibration(tmp_path):
+    """The practice UR3 has a joint that turns the other way, and one that begins elsewhere."""
+    b, panel = bench(tmp_path)
+    sign, offset = np.array([1, 1, 1, 1, 1, -1]), np.array([90.0, 0, 0, 0, 0, 0])
+
+    def pose(away, eye=0.0):
+        def act(p):
+            fr5 = READY + away
+            p.turn("fr5", fr5, 0.2)
+            p.turn("ur3", (fr5 - offset) / sign + eye, 0.2)
+            time.sleep(0.7)
+            p._keys.append((time.monotonic(), "still"))
+
+        return act
+
+    far = np.array([48, -20, -30, 50, -25, -50])
+    thirds = [far * [1, 1, 1, 1, 1, 0.1], far]  # first, joint 6 is still where it was in pose 1
+
+    def third(p):
+        pose(thirds.pop(0) if len(thirds) > 1 else thirds[0])(p)
+
+    rules = [("Pose 1", pose(0, 1.5)), ("Pose 2", pose(30)), ("right", "save"),
+             ("Look at these joints", "sure"), ("Pose 3", third)]  # fmt: skip
+    person = Person(panel, rules)
+    assert setup.calibration(b, person).status == "ok"
+    assert sum("Pose 3" in t for t in person.titles) == 2  # it had to be done again
+    assert sum("Look at these joints" in t for t in person.titles) == 1
+    saved = load_config(None, (), b.calibration).mapping
+    assert saved.sign == tuple(sign) and saved.offset_deg == tuple(offset) and saved.calibrated
+
+    # A third pose that does not fit shows that something is wrong.
+    rules[-1] = ("Pose 3", pose(far, eye=-110))
+    person = Person(panel, rules)
+    assert setup.calibration(b, person).status == "fail"
+
+
+def cover(number):
+    return lambda p: put(covered=number)(p)
+
+
+def test_cameras(tmp_path):
+    b, panel = bench(tmp_path)
+    rules = [("Cover the overhead", cover(1)), ("Cover the wrist", cover(2)),
+             ("Take your hand", put(covered=0)), ("every picture", "good"),
+             ("Remember", "save")]  # fmt: skip
+    person = Person(panel, rules)
+    assert setup.cameras(b, person).status == "ok", person.results
+    assert person.shown == ["overhead", "wrist"]
+
+    person = Person(panel, rules)
+    assert setup.cameras(b, person).status == "ok", person.results
+    assert "where it was" in person.text("wrist place")
+
+    import cv2
+
+    file = str(b.references / "wrist.png")  # as if the camera had been turned
+    cv2.imwrite(file, np.roll(cv2.imread(file), 25, axis=1))
+    swapped = [("Cover the overhead", cover(2)), *rules[1:]]
+    person = Person(panel, swapped)
+    assert setup.cameras(b, person).status == "fail"
+    assert "25 pixels" in person.text("wrist place")
+    assert "'wrist' went dark" in person.text("overhead")
+
+
+def press_then_pull(p):
+    """The page asks again once it has seen the pedal pressed."""
+    time.sleep(0.3)
+    p.panel["pedal_cable" if p.panel["pedal"] else "pedal"] = 1 - p.panel["pedal"]
+
+
+def test_stops_and_cables(tmp_path):
+    b, panel = bench(tmp_path)
+
+    def presses(p):
+        for _ in range(3):
+            time.sleep(0.1)
+            p.panel["pedal"] = 1
+            time.sleep(0.1)
+            p.panel["pedal"] = 0
+
+    rules = [
+        ("Press and release the pedal 3", presses), ("Press and release", lambda p: None),
+        ("Does a cable go", "cable"),
+        ("pull out its plug", press_then_pull),
+        ("Did the page notice", "once"), ("Plug the pedal", put(pedal=0, pedal_cable=1)),
+        ("Press the emergency stop of the FR5", put(fr5_stop=1)),
+        ("clear the stop on the FR5", put(fr5_stop=0)),
+        ("Press the emergency stop of the UR3", put(ur3_stop=1)),
+        ("On the UR3's pendant", put(ur3_stop=0)),
+        ("network cable of the UR3", put(ur3_cable=0)),
+        ("network cable of the FR5", put(fr5_cable=0)),
+        ("Plug the cable", put(ur3_cable=1, fr5_cable=1)),
+    ]  # fmt: skip
+    person = Person(panel, rules)
+    assert safety.stops(b, person).status == "ok", person.results
+    assert len(person.results) == 6
+
+
+def test_the_short_version_is_only_for_today(tmp_path):
+    b, panel = bench(tmp_path, what="daily")
+
+    def presses(p):
+        for _ in range(3):
+            time.sleep(0.1)
+            p.panel["pedal"] = 1
+            time.sleep(0.1)
+            p.panel["pedal"] = 0
+
+    rules = [
+        ("Press and release the pedal 3", presses), ("Press and release", lambda p: None),
+        ("Does a cable go", "cable"),
+        ("pull out its plug", press_then_pull),
+        ("Did the page notice", "once"), ("Plug the pedal", put(pedal=0, pedal_cable=1)),
+        ("Press the emergency stop of the FR5", put(fr5_stop=1)),
+        ("clear the stop on the FR5", put(fr5_stop=0)),
+        ("Press the emergency stop of the UR3", put(ur3_stop=1)),
+        ("On the UR3's pendant", put(ur3_stop=0)),
+    ]  # fmt: skip
+    person = Person(panel, rules)
+    verdict = attempt("stops", b, person)
+    assert verdict.status == "ok" and "work today" in verdict.summary
+    assert not any("cable go" in title for title in person.titles)  # once is enough for that
+    assert verdict.data["part"] == "daily"  # so that it never replaces the whole test
+    assert {r["name"] for r in person.results if r["status"] == "ok"} >= set(tests.DAILY)
+
+
+def test_stops_that_nobody_tried_are_not_passed(tmp_path):
+    b, panel = bench(tmp_path)
+    person = Person(panel, [("", "skip")])
+    assert safety.stops(b, person).status == "skip"
+
+
+@pytest.mark.parametrize(
+    ("title", "result"),
+    [("Press the emergency stop of the FR5", "FR5 emergency stop"),
+     ("network cable of the UR3", "UR3 network cable"), ("pull out its plug", "Pedal unplugged")],
+)  # fmt: skip
+def test_a_stop_that_is_not_noticed_is_a_failure(tmp_path, title, result):
+    """Without a button for it, one could only skip it, and it would look like not tested yet."""
+    b, panel = bench(tmp_path)
+
+    def presses(p):
+        for _ in range(3):
+            put(pedal=1)(p)
+            put(pedal=0)(p)
+
+    person = Person(panel, [("Press and release the pedal 3", presses), (title, "nothing"),
+                            ("Does a cable go", "cable"),
+                            ("Press and release", lambda p: None), ("", "skip")])  # fmt: skip
+    assert safety.stops(b, person).status == "fail"
+    assert person.status(result) == "fail" and "was not noticed" in person.text(result)
+
+
+def three_presses(p):
+    """Once, although the page repeats its instruction after every press."""
+    if getattr(p, "has_pressed", False):
+        return
+    p.has_pressed = True
+    for _ in range(3):
+        put(pedal=1)(p)
+        put(pedal=0)(p)
+
+
+THREE = [("Press and release the pedal 3", three_presses), ("Press and release", lambda p: None)]
+
+
+def test_a_plug_pulled_from_a_pedal_that_was_not_pressed_proves_nothing(tmp_path):
+    b, panel = bench(tmp_path)
+    person = Person(panel, [*THREE, ("Does a cable go", "cable"),
+                            ("pull out its plug", put(pedal_cable=0)), ("", "skip")])  # fmt: skip
+    assert safety.stops(b, person).status == "skip"
+    assert person.status("Pedal unplugged") == "skip"
+    assert "not held down" in person.text("Pedal unplugged")
+
+
+def test_a_pedal_that_seems_released_while_its_plug_comes_out_is_right(tmp_path):
+    b, panel = bench(tmp_path)
+
+    def pull(p):
+        if not p.panel["pedal"] and p.panel["pedal_cable"]:
+            put(pedal=1)(p)
+            put(pedal=0)(p)
+            p.panel["pedal_cable"] = 0
+
+    person = Person(panel, [*THREE, ("Does a cable go", "cable"), ("pull out its plug", pull),
+                            ("Did the page notice", "once"), ("", "skip")])  # fmt: skip
+    safety.stops(b, person)
+    assert person.status("Pedal unplugged") == "ok"
+
+
+def test_a_pedal_by_radio_is_refused(tmp_path):
+    b, panel = bench(tmp_path)
+    person = Person(panel, [*THREE, ("Does a cable go", "radio"), ("", "skip")])
+    assert safety.stops(b, person).status == "fail"
+    assert "battery" in person.text("Pedal")
+
+
+def test_a_driver_with_an_error_of_its_own_can_pass_the_pedal_test(tmp_path, monkeypatch):
+    """As in the example of `Button`, but without turning the OSError into a DriverError."""
+    from vla_fr5.practice import PracticePedal
+
+    b, panel = bench(tmp_path)
+    real = PracticePedal.read
+
+    def read(self):
+        if not panel["pedal_cable"]:
+            raise OSError(19, "No such device")
+        return real(self)
+
+    monkeypatch.setattr(PracticePedal, "read", read)
+    person = Person(panel, [*THREE, ("Does a cable go", "cable"),
+                            ("pull out its plug", press_then_pull), ("Did the page notice", "once"),
+                            ("Plug the pedal", put(pedal=0, pedal_cable=1)),
+                            ("", "skip")])  # fmt: skip
+    safety.stops(b, person)
+    assert person.status("Pedal unplugged") == "ok"
+
+
+def test_a_pedal_that_answers_late_is_a_failure(tmp_path, monkeypatch):
+    """Its last sign of life is what counts, also when each answer looks fresh."""
+    from vla_fr5.interfaces import ButtonSample
+    from vla_fr5.practice import PracticePedal
+
+    b, panel = bench(tmp_path)
+    real = PracticePedal.read
+    monkeypatch.setattr(
+        PracticePedal, "read", lambda self: ButtonSample(real(self).pressed, time.monotonic() - 0.3)
+    )
+
+    def presses(p):
+        for _ in range(3):
+            put(pedal=1)(p)
+            put(pedal=0)(p)
+
+    person = Person(panel, [("Press and release the pedal 3", presses), ("", "skip"),
+                            ("Press and", lambda p: None)])  # fmt: skip
+    assert safety.stops(b, person).status == "fail" and "ms old" in person.text("Pedal")
+
+
+def test_a_short_gap_is_no_pulled_cable(tmp_path):
+    b, panel = bench(tmp_path)
+
+    def loose_plug(p):
+        for _ in range(3):
+            put(ur3_cable=0)(p)
+            put(ur3_cable=1)(p)
+        p._keys.append((time.monotonic(), "nothing"))
+
+    person = Person(panel, [("network cable of the UR3", loose_plug)])
+    safety._cable(b, person, "ur3", "UR3")
+    assert person.status("UR3 network cable") == "fail"
+
+
+def test_a_computer_that_was_in_a_fault_does_not_pass(tmp_path, monkeypatch):
+    """The loop ran punctually, but its FR5 stood still because of a fault."""
+    from vla_fr5 import drivers
+
+    b, panel = bench(tmp_path, seconds=1.5)
+    mocks = drivers.with_mocks(b.config)
+    for change, why in (
+        ({"leader": replace(mocks.leader, driver="spy:SpyLeader",
+                            options={"stops_after_s": 1.0})}, "stopped with a fault"),
+        ({"inputs": replace(mocks.inputs, hold=replace(mocks.inputs.hold,
+                                                       options={"held_s": []}))}, "never followed"),
+    ):  # fmt: skip
+        monkeypatch.setattr(setup.drivers, "with_mocks", lambda _, c=change: replace(mocks, **c))
+        person = Person(panel, [])
+        assert setup.computer(b, person).status == "fail"
+        assert why in person.text("Control loop")
+
+
+def test_rehearsal(tmp_path):
+    b, panel = bench(tmp_path)
+    before = panel.arm("fr5")
+
+    def steer(p):
+        hold(p)
+        for i in range(12):
+            p.turn("ur3", READY + 1.5 * (i + 1), 0.25)
+        p.panel["pedal"] = 0
+
+    def apart(p):
+        time.sleep(1)
+        p.turn("ur3", READY + 25, 0.2)
+        hold(p)
+        time.sleep(0.5)
+        p.panel["pedal"] = 0
+
+    rules = [("Hold the UR3", "go"), ("Hold the pedal and move", steer),
+             ("Release the pedal", lambda p: None), ("Move the arms", apart),
+             ("Everything was seen", "end"), ("same way", "yes")]  # fmt: skip
+    person = Person(panel, rules)
+    verdict = safety.rehearsal(b, person)
+    assert verdict.status in ("ok", "warn"), (person.results, person.said)
+    for name in ("Follows", "Stops", "Refuses", "Direction"):
+        assert person.status(name) == "ok"
+    assert np.array_equal(panel.arm("fr5"), before)  # it is only a rehearsal
+
+
+def test_a_rehearsal_needs_every_joint(tmp_path):
+    b, panel = bench(tmp_path)
+
+    def steer(p):
+        hold(p)
+        for i in range(8):
+            p.turn("ur3", READY + 1.5 * (i + 1) * np.array([1, 1, 1, 1, 1, 0]), 0.25)
+        p.panel["pedal"] = 0
+        time.sleep(0.3)
+        p._keys.append((time.monotonic(), "end"))
+
+    person = Person(panel, [("Hold the UR3", "go"), ("Hold the pedal and move", steer),
+                            ("same way", "yes"), ("", lambda p: None)])  # fmt: skip
+    verdict = tests.completed(tests.BY_NAME["rehearsal"], b, person, safety.rehearsal(b, person))
+    assert person.status("Follows") == "ok"
+    assert verdict.status == "skip" and "Every joint" in verdict.summary
+
+
+def test_every_way_to_stop(tmp_path):
+    b, panel = bench(tmp_path, speed=10)
+
+    def again(p):
+        """Both arms are lined up, and nothing is held."""
+        p.panel["pedal"] = 0
+        time.sleep(0.2)
+        p.panel.set_arm("ur3", p.panel.arm("fr5"))
+        p._keys.append((time.monotonic() + 0.2, "go"))
+
+    def turning(p):
+        hold(p)
+        title, end = p.titles[-1], time.monotonic() + 15
+        while time.monotonic() < end and (p.titles[-1] == title or "while joint 6" in p.titles[-1]):
+            q = p.panel.arm("ur3")
+            q[5] += 5 / 60
+            p.panel.set_arm("ur3", q)
+            time.sleep(1 / 60)
+
+    rules = [
+        ("in five ways", "go"), ("^Next", again), ("Hold the pedal and turn", turning),
+        ("^Release the pedal", put(pedal=0)),
+        ("^Press the emergency stop", put(fr5_stop=1)), ("^Release the em", put(fr5_stop=0)),
+        ("^Pull out .* UR3", put(ur3_cable=0)), ("^Plug the UR3", put(ur3_cable=1)),
+        ("^Pull out .* FR5", put(fr5_cable=0)), ("^Plug .* FR5", put(fr5_cable=1)),
+        ("stand still now", "yes"),
+    ]  # fmt: skip
+    person = Person(panel, rules, 100)
+    verdict = motion.every_stop(b, person)
+    assert verdict.status == "ok", (person.results, person.said)
+    assert [r["name"] for r in person.results] == list(tests.BY_NAME["every_stop"].must)
+    assert verdict.data["tested"] == {6: 10.0}
+    for name, seen in (("Pedal", "released"), ("Emergency stop", "fault"), ("UR3 cable", "leader")):
+        assert seen in person.text(name)
+
+
+def test_a_way_to_stop_that_does_not_stop_ends_the_test(tmp_path):
+    b, panel = bench(tmp_path, speed=10)
+
+    def turning(p):
+        hold(p)
+        for i in range(400):
+            p.panel.set_arm("ur3", READY + [0, 0, 0, 0, 0, i / 12])
+            time.sleep(1 / 60)
+
+    rules = [("in five ways", "go"), ("^Next", "go"), ("Hold the pedal and turn", turning),
+             ("^Release the pedal", "nothing")]  # fmt: skip
+    person = Person(panel, rules)
+    verdict = motion.every_stop(b, person)
+    assert verdict.status == "fail" and verdict.data["tested"] == {}
+    assert [r["name"] for r in person.results] == ["Pedal"]
+
+
+GO = ("", "go")
+
+
+def test_one_joint(tmp_path):
+    b, panel = bench(tmp_path, joint=6, angle=6.0, speed=10.0, times=1)
+    person = Person(
+        panel, [("Joint 6 of the FR5", "go"), ("Hold the pedal", hold), ("Was it", "yes")]
+    )
+    verdict = motion.one_joint(b, person)
+    assert verdict.status == "ok", person.results
+    assert "FR5" in " ".join(motion.BEFORE) and person.status("Delay") == "ok"
+    moved = np.ptp(verdict.data["curve"]["measured"])
+    assert moved == pytest.approx(6, abs=0.2)
+    assert np.allclose(panel.arm("fr5"), READY, atol=0.3)  # it came back
+
+
+def test_a_movement_beyond_the_limits_is_refused_before_anything_moves(tmp_path):
+    b, panel = bench(tmp_path, joint=2, angle=30.0, speed=5.0, times=1)
+    panel.set_arm("fr5", [0, 60, 90, -90, -90, 0])
+    with pytest.raises(ReplayError, match="J2 goes from"):
+        motion.one_joint(b, Person(panel, []))
+
+
+def test_follow(tmp_path):
+    b, panel = bench(tmp_path, joint=6, speed=10.0)
+
+    def steer(p):
+        hold(p)
+        for i in range(10):
+            p.turn("ur3", READY + [0, 0, 0, 0, 0, i + 1], 0.2)
+        p.panel["pedal"] = 0
+        time.sleep(0.5)
+        p._keys.append((time.monotonic(), "end"))
+
+    person = Person(panel, [("copy the UR3", "go"), ("Hold the pedal", steer), ("same way", "yes")])
+    assert motion.follow(b, person).status == "ok", person.results
+    assert person.status("Other joints") == "ok"
+
+
+def test_stopping_distance(tmp_path):
+    b, panel = bench(tmp_path, joint=6, angle=20.0, speed=10.0, times=2)
+    asked = []
+
+    def swing(p):
+        hold(p)
+        asked.append(1)
+        before, even = p.panel.arm("fr5")[5], 0
+        for _ in range(400):
+            time.sleep(0.05)
+            now = p.panel.arm("fr5")[5]
+            speed, before = abs(now - before) / 0.05, now
+            even = even + 1 if speed > 9 else 0
+            # The first time much too early, which must not count.
+            if even > 5 or (len(asked) == 1 and 1 < speed < 6):
+                break
+        p.panel["pedal"] = 0
+
+    person = Person(panel, [("Joint 6 will", "go"), ("Hold the pedal, and", swing)])
+    verdict = motion.stopping(b, person)
+    assert verdict.status == "ok", person.results
+    assert len(asked) == 3 and len(verdict.data["stops"]) == 2
+    for stop in verdict.data["stops"]:
+        assert 8.7 < stop["speed"] < 11 and 0.1 < stop["seconds"] < 0.6 and 0.3 < stop["deg"] < 4
+    assert verdict.data["tested"] == {6: 10.0}
+
+
+def test_a_swing_that_cannot_reach_its_speed_is_refused(tmp_path):
+    b, panel = bench(tmp_path, joint=6, angle=3.0, speed=10.0, times=2)
+    with pytest.raises(ConfigError, match=r"too short to reach 9.7 deg/s. Swing by at least"):
+        motion.stopping(b, Person(panel, []))
+
+
+def test_repeatability(tmp_path):
+    b, panel = bench(tmp_path, times=3, angle=3.0, speed=20.0, joint=0)
+    b.config = load_faster(b.config)
+    person = Person(panel, [("second pose", "go"), ("Hold the pedal until", hold)])
+    verdict = motion.repeatability(b, person)
+    assert verdict.status == "ok", person.results
+    assert person.text("Rounds") == "3 of 3"
+    assert len(verdict.data["poses"]["A"]["off_mm"]) == 3
+    assert verdict.data["poses"]["B"]["rp_mm"] < 0.05
+
+
+def load_faster(config):
+    from dataclasses import replace
+
+    return replace(config, motion=replace(config.motion, max_speed_deg_s=20.0))
+
+
+def test_repeatability_after_iso_9283():
+    # Four arrivals, each 1 mm from their middle: no spread of that distance, so RP is 1.
+    points = np.array([[1.0, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]])
+    assert motion.pose_repeatability(points) == pytest.approx(1)
+    # The formula written out for uneven ones.
+    points = np.random.default_rng(1).normal(0, 0.02, (30, 3))
+    away = np.sqrt(((points - points.mean(0)) ** 2).sum(1))
+    s = np.sqrt(((away - away.mean()) ** 2).sum() / 29)
+    assert motion.pose_repeatability(points) == pytest.approx(away.mean() + 3 * s)
+
+
+def test_gripper(tmp_path):
+    b, panel = bench(tmp_path, times=2)
+    person = Person(panel, [("will close and open", "go"), ("Closing|Opening", lambda p: None),
+                            ("Did it close", "yes")])  # fmt: skip
+    assert motion.gripper(b, person).status == "ok", person.results
+    assert "0.4" in person.text("Closing") or "0.5" in person.text("Closing")
+
+
+def test_a_part_that_was_skipped_does_not_count():
+    """The whole list: whatever a test must show has to be there before it counts."""
+    talk = Person(None, [])
+    for test in tests.TESTS:
+        if not test.must:
+            continue
+        config = load_config(None, REAL)
+        b = setup.Bench(config, {})
+        talk.results = [{"name": n, "status": "ok", "text": ""} for n in test.must]
+        assert tests.completed(test, b, talk, talk.verdict()).status == "ok"
+        for i, name in enumerate(test.must):
+            lines = [{"name": n, "status": "ok", "text": ""} for n in test.must]
+            for part in (lines[:i] + lines[i + 1 :], [*lines, {**lines[i], "status": "skip"}]):
+                talk.results = [x for x in part if x["name"] != name or x["status"] == "skip"]
+                verdict = tests.completed(test, b, talk, talk.verdict())
+                assert verdict.status == "skip"
+                assert name in verdict.summary or len(test.must) == 1, test.name
+
+
+def test_what_a_movement_counts_for(config):
+    from vla_fr5.motion_log import Motion
+
+    def seen(moved, fastest, tool=0.0):
+        by_joint = np.eye(6)[0] * tool  # joint 1 swings the whole arm
+        m = Motion(np.array(moved, float), np.array(fastest, float), tool, by_joint,
+                   *[None] * 3, 0, 0, False)  # fmt: skip
+        return motion.covered(config, m, list(range(6)))
+
+    limit = config.motion.max_speed_deg_s
+    assert seen([0] * 6, [0] * 6) == {}
+    # Joint 2 hardly turned, and joint 3 turned slowly.
+    found = seen([20, 1, 20, 20, 20, 20], [limit, limit, limit / 4, limit, limit, limit * 0.9])
+    assert set(found) == {1, 3, 4, 5, 6} and found[1] == found[6] == limit
+    assert found[3] == pytest.approx(limit / 4 / motion.REACHED)
+    # The tool was at its own limit, so joint 1 cannot get faster in this pose. That says nothing
+    # about the others, which only turned slowly.
+    found = seen([20] * 6, [2] * 6, config.motion.max_tool_speed_mm_s)
+    assert found[1] == limit
+    assert [found[j] for j in range(2, 7)] == [pytest.approx(2 / motion.REACHED)] * 5
+
+
+# --- the path and the rules -----------------------------------------------------------------------
+
+
+def test_a_swing_keeps_its_speed():
+    path = motion.swinging(READY, 20 * np.eye(6)[5], 10, 30, 2)
+    v = np.diff(path.episode.action[:, 5]) * 50
+    assert np.abs(v).max() <= 10.001 and np.abs(np.diff(v) * 50).max() < 31
+    assert (np.abs(v) > 9.99).mean() > 0.6
+    with pytest.raises(ValueError, match="too short"):
+        motion.swinging(READY, np.eye(6)[5], 10, 30, 2)
+
+
+def test_a_path_never_breaks_its_speed_and_acceleration():
+    for angle, speed in ((1, 5), (10, 10), (60, 60)):
+        path = back_and_forth(READY, angle * np.eye(6)[2], speed, 50, 2)
+        q = path.episode.action[:, 2]
+        v = np.diff(q) * 50
+        assert np.abs(v).max() <= speed * 1.001
+        assert np.abs(np.diff(v) * 50).max() <= 50
+        assert [name for name, _, _ in path.rests] == ["A", "B", "A", "B", "A"]
+        for name, a, z in path.rests:
+            rest = q[round(a * 50) : round(z * 50) + 1]
+            assert np.allclose(rest, 90 + (angle if name == "B" else 0))
+    assert travel_s(0.01, 60, 50) == 0.2
+
+
+REAL = ("leader.ip=192.0.2.10", "follower.ip=192.0.2.11")
+
+
+@pytest.mark.parametrize("name", [t.name for t in tests.TESTS if t.moves])
+def test_no_test_can_move_the_real_fr5(tmp_path, name):
+    """Phase 4 is not approved. And without --enable-motion, not even the lock is asked."""
+    params = tests.read_params(
+        tests.BY_NAME[name],
+        {"folder": "x", "results": "x", "episode": 0},
+    )
+    b = setup.Bench(load_config(None, REAL), params, motion=True, history=History(tmp_path / "h"))
+    with pytest.raises(ConfigError, match="locked until Phase 4"):
+        tests.run(name, b, Person(None, []))
+    b.motion = False
+    with pytest.raises(ConfigError, match="--enable-motion"):
+        tests.run(name, b, Person(None, []))
+
+
+def test_a_pedal_on_the_screen_never_moves_a_real_fr5(tmp_path, monkeypatch):
+    """Not even once phase 4 is approved."""
+    from vla_fr5 import drivers
+    from vla_fr5.practice import new_panel
+    from vla_fr5.process import ControlProcess
+
+    config = with_screen_pedal(load_config(None, REAL), new_panel(tmp_path).path)
+    monkeypatch.setattr(drivers, "check_motion_lock", lambda *_: None)
+    with pytest.raises(ConfigError, match=r"inputs.hold.driver is a mock"):
+        ControlProcess(config, enable_motion=True)
+
+
+def test_values_from_the_page_are_checked():
+    test = tests.BY_NAME["one_joint"]
+    good = tests.read_params(test, {"joint": "3", "angle": "7", "other": "x"})
+    assert good == {"joint": 3, "angle": 7.0, "speed": 5.0, "times": 2.0}
+    for bad in ({"joint": 7}, {"angle": 400}, {"speed": "fast"}, {"speed": "nan"}):
+        with pytest.raises(ConfigError):
+            tests.read_params(test, bad)
+    with pytest.raises(ConfigError, match="still empty"):
+        tests.read_params(tests.BY_NAME["record"], {})
+
+
+def test_the_panel_is_shared(tmp_path):
+    from vla_fr5.practice import new_panel
+
+    a = new_panel(tmp_path)
+    b = Panel(a.path)
+    b.set_arm("ur3", READY + 1)
+    b["pedal"] = 1
+    assert np.array_equal(a.arm("ur3"), READY + 1) and a["pedal"] == 1
+    assert a.all()["fr5_cable"] == 1
+
+
+def test_the_page_says_that_the_fr5_must_be_enabled_again(tmp_path, monkeypatch):
+    """After an emergency stop. Otherwise the test would wait for ever without a word."""
+    from vla_fr5.practice import PracticeFollower
+
+    b, panel = bench(tmp_path)
+    enabled = []
+    read = PracticeFollower.read
+    monkeypatch.setattr(
+        PracticeFollower, "read", lambda self: replace(read(self), ready=bool(enabled))
+    )
+    texts = []
+
+    class Reader(Person):
+        def now(self, title, text="", buttons=None, checks=()):
+            texts.append(text)
+            if "not enabled" in text:
+                enabled.append(True)
+
+    motion._wait_until_both_run(b, Reader(panel, [], 20), "Release the emergency stop")
+    assert "Enable it on its pendant" in texts[-2]

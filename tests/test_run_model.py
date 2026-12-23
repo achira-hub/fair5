@@ -1,0 +1,463 @@
+"""The whole `run` command with stand-ins, and the rules for when a model may move the FR5."""
+
+import json
+from dataclasses import replace
+
+import numpy as np
+import pytest
+from conftest import with_table
+from operator_keys import Operator, Terminal
+
+from vla_fr5 import drivers, run_model
+from vla_fr5.config import CAP_LEADER_GAP_DEG, ConfigError, load_config
+from vla_fr5.drivers import with_mocks
+from vla_fr5.interfaces import Frame
+from vla_fr5.loop import SNAPSHOT
+from vla_fr5.mocks import READY_POSE_DEG, MockModel
+from vla_fr5.recorder import NO, QUIT, START_STOP, YES
+from vla_fr5.run_model import Guide, check_setup, model_config
+from vla_fr5.start_pose import StartPose
+from vla_fr5.trials import RESULTS
+
+SMALL = [f"cameras.{c}.{s}" for c in ("overhead", "wrist") for s in ("width=64", "height=48")]
+IMAGE = Frame(np.zeros((48, 64, 3), np.uint8), 1.0, 1)
+TRIAL = [(r"Space: start", 0, START_STOP), (r"The model runs", 1.0, START_STOP)]
+
+
+def settings(*extra, hold="[[1.0, 60]]"):
+    config = with_mocks(load_config(overrides=[*SMALL, "tasks=[move]", *extra]))
+    hold_button = replace(config.inputs.hold, options={"held_s": json.loads(hold)})
+    return replace(config, inputs=replace(config.inputs, hold=hold_button))
+
+
+def spied(config, tmp_path):
+    """The same settings, with an FR5 that counts as real, and writes down what is done to it."""
+    log, button = str(tmp_path / "log"), config.inputs.hold
+    config = with_table(config)
+    return replace(
+        config,
+        follower=replace(config.follower, driver="spy:SpyFollower", options={"log": log}),
+        gripper=replace(config.gripper, driver="spy:SpyGripper", options={"log": log}),
+        model=replace(config.model, driver="spy:SpyModel"),
+        cameras={n: replace(c, driver="spy:SpyCamera") for n, c in config.cameras.items()},
+        inputs=replace(config.inputs, hold=replace(button, driver="spy:SpyButton")),
+    )
+
+
+@pytest.fixture
+def start(tmp_path, monkeypatch):
+    """Runs the program with a given model. Returns the exit code, the text, and each target."""
+
+    def start(config, *script, model=None, motion=True, folder=tmp_path / "results", **options):
+        operator, steps, shown = Operator(*script), [], []
+        if model:
+            monkeypatch.setattr(drivers, "make_model", lambda *_: model)
+        step = Guide.step
+
+        def noted(self, allowed, following, task, s, pictures, gripper):
+            target = step(self, allowed, following, task, s, pictures, gripper)
+            steps.append((allowed, following, s.copy(), np.degrees(target), self.opening))
+            return target
+
+        def show(text):
+            shown.append(text)
+            operator.show(text)
+
+        monkeypatch.setattr(Guide, "step", noted)
+        code = run_model.run_model(
+            config, folder, motion, keys=operator.key, show=show,
+            ask=lambda _: "run", **options,
+        )  # fmt: skip
+        assert not operator.script, operator.text[-3000:]
+        return code, "".join(shown), steps
+
+    return start
+
+
+def results(tmp_path):
+    lines = (tmp_path / "results" / RESULTS).read_text().splitlines()
+    return [json.loads(line) for line in lines]
+
+
+# --- the whole program ----------------------------------------------------------------------------
+
+
+def test_two_trials_with_stand_ins(tmp_path, start):
+    code, text, steps = start(
+        spied(settings(), tmp_path), *TRIAL, ("Did it", 0, YES), *TRIAL, ("Did it", 0, NO),
+        ("Space: start", 0, QUIT),
+    )  # fmt: skip
+    assert code == 0
+    first, second = results(tmp_path)
+    assert (first["success"], second["success"]) == (True, False)
+    assert first["seconds"] == pytest.approx(1.0, abs=0.2) and first["model"] == "stand-in"
+    assert first["slower"] == 1 and first["delay_ms"] == [100, 100] and first["waits"] == 0
+    assert "1 of   2 =  50%" in text
+
+    # Outside a trial the FR5 stands still, even while the pedal is held.
+    held = [s for s in steps if s[1] and not s[0]]
+    assert len(held) > 3
+    assert all(s[4] is None for s in held)
+    before = [s for s in steps[: next(i for i, s in enumerate(steps) if s[0])]]
+    assert all(np.allclose(s[3], READY_POSE_DEG, atol=0.01) for s in before if s[1])
+    moved = np.array([s[2]["command_deg"] for s in steps if s[0]])
+    assert np.ptp(moved, axis=0) == pytest.approx(np.full(6, 5.2), abs=1.2)
+    log = (tmp_path / "log").read_text().split()
+    assert log[0] == "follower_connect" and log[-2:] == ["servo_end", "close"]
+
+
+def test_the_start_pose_of_the_recording_is_shown(tmp_path, start, monkeypatch):
+    here, turn, asked = np.array(READY_POSE_DEG, float), np.array([20, 0, 0, 0, 0, 0]), []
+
+    def poses(folder, tasks):
+        asked.append((folder, tasks))
+        return {"move": StartPose(here + turn, here + turn, here + turn)}
+
+    monkeypatch.setattr(run_model, "read_start_poses", poses)
+    code, text, _ = start(
+        settings(), ("turn J1", 0, START_STOP), ("The model runs", 1.0, START_STOP),
+        ("Did it", 0, YES), ("Space: start", 0, QUIT), recording=tmp_path / "cube",
+    )  # fmt: skip
+    assert code == 0 and asked == [(tmp_path / "cube", ("move",))]
+    assert f"Bring the FR5 to this pose (J1 {here[0] + 20:.0f}" in text
+    assert "start pose: turn J1 by +20 deg" in text
+    assert "hardly moved" not in text and results(tmp_path)[0]["moved_deg"] > 2
+
+
+def test_a_trial_that_was_stopped_early_gets_no_wrong_hint(tmp_path, start):
+    _, text, _ = start(
+        settings(), TRIAL[0], ("The model runs", 0.2, START_STOP), ("Did it", 0, NO),
+        ("Space: start", 0, QUIT),
+    )  # fmt: skip
+    assert "hardly moved" not in text
+
+
+def test_a_model_that_does_not_begin_is_named(tmp_path, start):
+    class Still(MockModel):
+        def step(self, seen, t, behind=0):
+            return np.append(seen["observation.state"][:6], 1.0)
+
+    code, _, _ = start(
+        settings(), TRIAL[0], ("The model runs", 3.2, START_STOP),
+        ("hardly moved(?s:.*)Did it", 0, NO), ("Space: start", 0, QUIT),
+        model=Still(),
+    )  # fmt: skip
+    assert code == 0 and results(tmp_path)[0]["moved_deg"] < 0.5
+
+
+def test_releasing_the_pedal_stops_the_model(tmp_path, start):
+    code, text, _ = start(
+        settings(hold="[[1.0, 2.5]]"), TRIAL[0], ("Did it", 0, YES), ("Space: start", 0, QUIT)
+    )
+    assert code == 0 and "Hold the pedal" in text
+    assert results(tmp_path)[0]["seconds"] == pytest.approx(1.5, abs=0.3)
+
+
+def test_a_model_that_fails_stops_the_fr5_and_the_program(tmp_path, start):
+    class Failing(MockModel):
+        def step(self, seen, t, behind=0):
+            if self._steps == 20:
+                self.failure = "the model stopped: out of memory"
+            return super().step(seen, t, behind)
+
+    code, text, steps = start(
+        spied(settings(), tmp_path), TRIAL[0], ("out of memory", 0.5, NO), model=Failing()
+    )
+    assert code == 1
+    assert "Fix the cause" in text and "out of memory" in results(tmp_path)[0]["ended"]
+    speed = np.diff([s[2]["command_deg"][0] for s in steps[-5:]])
+    assert np.abs(speed).max() < 1e-6
+    assert steps[-1][2]["servo_on"] == 0
+
+
+def test_a_model_that_wants_too_much_is_stopped_but_may_try_again(tmp_path, start):
+    class Jumping(MockModel):
+        def step(self, seen, t, behind=0):
+            answer = super().step(seen, t, behind)
+            if answer is not None and self._steps > 15:
+                answer[1] += np.radians(20)
+            return answer
+
+    code, text, steps = start(
+        settings(), TRIAL[0], ("wanted to go too far", 0.3, NO), ("Space: start", 0, QUIT),
+        model=Jumping(),
+    )  # fmt: skip
+    assert code == 0 and "Did it succeed?" in text
+    moved = np.array([s[2]["command_deg"][1] for s in steps if np.isfinite(s[2]["command_deg"][1])])
+    assert np.ptp(moved) < 2.5
+
+
+def test_a_camera_that_stops_ends_the_trial(tmp_path, start, monkeypatch):
+    from vla_fr5.camera import Cameras
+
+    newest, count = Cameras.newest, [0]
+
+    def stale(self):
+        count[0] += 1
+        pictures = newest(self)
+        if count[0] > 75:
+            pictures["wrist"] = replace(pictures["wrist"], t=pictures["wrist"].t - 0.3)
+        return pictures
+
+    monkeypatch.setattr(Cameras, "newest", stale)
+    code, _, _ = start(
+        settings(), TRIAL[0], ("wrist camera gave no new picture", 0, NO),
+        ("Space: start", 0, QUIT),
+    )  # fmt: skip
+    assert code == 0 and "wrist camera" in results(tmp_path)[0]["ended"]
+
+
+def test_a_dry_run_shows_the_model_the_real_pose_and_keeps_nothing(tmp_path, start):
+    seen = []
+
+    class Watching(MockModel):
+        def step(self, seen_now, t, behind=0):
+            seen.append(np.degrees(seen_now["observation.state"][:6]))
+            return super().step(seen_now, t, behind)
+
+    code, text, steps = start(
+        spied(settings(), tmp_path), *TRIAL, ("stood still(?s:.*)Space: start", 0, QUIT),
+        model=Watching(wave_deg=8), motion=False,
+    )  # fmt: skip
+    assert code == 0 and "Dry run" in text and "THE FR5 WILL MOVE" not in text
+    assert np.allclose(seen, READY_POSE_DEG, atol=0.01)  # the real one never moves
+    assert np.ptp([s[2]["follower_deg"][0] for s in steps if s[0]]) > 1  # the pretended one does
+    assert not (tmp_path / "results").exists()
+    assert "servo" not in (tmp_path / "log").read_text()
+
+
+def test_nothing_moves_without_the_typed_word(tmp_path):
+    shown = []
+    code = run_model.run_model(
+        spied(settings(), tmp_path), tmp_path / "r", True, show=shown.append, ask=lambda _: "yes"
+    )
+    assert code == 1 and "Nothing moved" in shown[-1]
+    assert not (tmp_path / "log").exists()
+
+
+def test_ctrl_c_ends_a_trial_in_an_orderly_way(tmp_path, start):
+    running = []
+
+    class Noting(MockModel):
+        def step(self, seen, t, behind=0):
+            running.append(1)
+            return super().step(seen, t, behind)
+
+    code, _, _ = start(
+        spied(settings(), tmp_path), TRIAL[0], model=Noting(), stop=lambda: len(running) > 10
+    )
+    assert code == 0
+    assert (tmp_path / "log").read_text().split()[-2:] == ["servo_end", "close"]
+
+
+def test_the_whole_command_in_a_real_terminal(tmp_path):
+    small = [x for s in [*SMALL, "tasks=[move]"] for x in ("--set", s)]
+    with Terminal("run", "--mock", *small, str(tmp_path / "results")) as terminal:
+        terminal.wait_for('Type "run" to go on:')
+        terminal.type("run\n")
+        for wanted, key in (
+            ("Space: start", " "), ("The model runs", " "), ("Did it succeed?", "y"),
+            ("Trial 2", "q"),
+        ):  # fmt: skip
+            terminal.wait_for(wanted)
+            terminal.type(key)
+        terminal.wait_for("1 of   1 = 100%")
+        assert terminal.program.wait(timeout=20) == 0
+        assert terminal.waits_for_enter()
+    assert results(tmp_path)[0]["success"] is True
+
+
+# --- the settings ---------------------------------------------------------------------------------
+
+
+def test_a_real_fr5_needs_a_real_model_and_real_cameras():
+    config = load_config(overrides=["follower.driver=spy:SpyFollower"])
+    real = replace(
+        config, cameras={n: replace(c, driver="spy:SpyCamera") for n, c in config.cameras.items()}
+    )
+    assert check_setup(real, enable_motion=False) == "fr5"
+    with pytest.raises(ConfigError, match=r"gripper\.driver: still a mock"):
+        check_setup(real, enable_motion=True)
+    with pytest.raises(ConfigError, match=r"cameras\.wrist\.driver.*still a mock"):
+        check_setup(replace(real, cameras=with_mocks(config).cameras), enable_motion=False)
+    with pytest.raises(ConfigError, match=r"model\.driver: still a mock"):
+        check_setup(replace(real, model=with_mocks(config).model), enable_motion=False)
+    assert check_setup(with_mocks(config), enable_motion=True) is None
+
+
+def test_a_model_needs_all_joints_a_camera_and_a_folder():
+    with pytest.raises(ConfigError, match="all six joints"):
+        check_setup(settings("motion.joints=[6]"), True)
+    with pytest.raises(ConfigError, match="at least one camera"):
+        check_setup(replace(settings(), cameras={}), True)
+    with pytest.raises(ConfigError, match="folder for the results"):
+        run_model.run_model(settings(), None, True)
+
+
+def test_only_what_leads_the_fr5_changes_and_no_limit_gets_wider():
+    before = settings("mapping.sign=[1, -1, 1, 1, 1, 1]", "mapping.offset_deg=[0, 90, 0, 0, 0, 0]")
+    after = model_config(before, enable_motion=True)
+    assert after.mapping.sign == (1,) * 6 and after.mapping.offset_deg == (0,) * 6
+    assert after.safety.max_leader_gap_deg == 8 < before.safety.max_leader_gap_deg
+    assert (after.limits, after.motion, after.workspace, after.inputs, after.follower) == (
+        before.limits, before.motion, before.workspace, before.inputs, before.follower,
+    )  # fmt: skip
+    changed = {"max_leader_gap_deg": 8, "leader_max_age_s": 0.1}
+    assert replace(after.safety, **changed) == replace(before.safety, **changed)
+    assert model_config(before, False).safety.max_leader_gap_deg == CAP_LEADER_GAP_DEG
+
+
+# --- from answers to targets ----------------------------------------------------------------------
+
+
+class Scripted(MockModel):
+    def __init__(self, *answers) -> None:
+        super().__init__()
+        self.answers, self.behind, self.started = list(answers), [], 0
+
+    def start(self, task):
+        self.started += 1
+
+    def step(self, seen, t, behind=0):
+        self.behind.append(behind)
+        return self.answers.pop(0)
+
+
+def snapshot(command=0.0, follower=0.0):
+    s = np.zeros((), SNAPSHOT)
+    s["command_deg"], s["follower_deg"], s["actual_deg"] = command, follower, follower
+    s["follower_t"] = 2.0
+    return s
+
+
+def answer(deg, gripper=1.0):
+    return np.append(np.radians(np.full(6, float(deg))), gripper)
+
+
+def go(guide, s=None, allowed=True, following=True):
+    target = guide.step(allowed, following, "move", s or snapshot(), {"wrist": IMAGE}, 1.0)
+    return np.degrees(target[0])
+
+
+def test_the_first_target_is_where_the_fr5_stands():
+    guide = Guide(Scripted(None, answer(3)))
+    go(guide, snapshot(follower=12), allowed=False, following=False)
+    assert go(guide) == pytest.approx(12)  # no answer yet
+    assert go(guide) == pytest.approx(3)
+
+
+def test_it_stays_at_the_last_target_while_the_model_is_late():
+    guide = Guide(Scripted(answer(1), None, None, answer(2), None))
+    assert [go(guide) for _ in range(5)] == pytest.approx([1, 1, 1, 2, 2])
+    assert guide.waits == 2
+
+
+def test_an_answer_that_is_no_number_is_never_used():
+    bad = answer(5)
+    bad[3] = np.nan
+    guide = Guide(Scripted(answer(1), bad))
+    assert [go(guide) for _ in range(2)] == pytest.approx([1, 1])
+
+
+def test_the_gripper_value_is_kept_between_0_and_1():
+    guide = Guide(Scripted(answer(1, 1.4), answer(1, -0.2), answer(1, 0.3)))
+    openings = []
+    for _ in range(3):
+        go(guide)
+        openings.append(guide.opening)
+    assert openings == pytest.approx([1.0, 0.0, 0.3])
+
+
+def test_the_gripper_acts_when_the_arm_gets_there():
+    model = Scripted(*(answer(i, gripper=1.0 if i < 3 else 0.0) for i in range(1, 7)), None, None)
+    guide = Guide(model)
+    openings = []
+    for command in (0, 0, 1, 2, 2.4, 2.6, 3, 6):  # closed from target 3 on
+        go(guide, snapshot(command=command))
+        openings.append(guide.opening)
+    assert openings == [1, 1, 1, 1, 1, 0, 0, 0]
+
+
+def test_after_a_pause_the_model_starts_again_from_where_the_fr5_is():
+    model = Scripted(answer(1), answer(9))
+    guide = Guide(model)
+    go(guide)
+    assert go(guide, snapshot(follower=4), allowed=False, following=True) == pytest.approx(1)
+    assert guide.opening is None
+    assert go(guide, snapshot(follower=4), allowed=False, following=False) == pytest.approx(4)
+    go(guide)
+    assert model.started == 2
+
+
+def test_slower_asks_the_model_less_often():
+    model = Scripted(*(answer(i) for i in range(3)))
+    guide = Guide(model, slower=3)
+    assert [go(guide) for _ in range(9)] == pytest.approx([0, 0, 0, 1, 1, 1, 2, 2, 2])
+
+
+def test_the_model_is_told_how_far_the_fr5_trails():
+    model = Scripted(*(answer(i) for i in range(1, 7)))
+    guide = Guide(model)
+    for command in (0, 0, 0, 1.1, 2.9, 5):
+        go(guide, snapshot(command=command))
+    # Targets before each step: none, 1, 1-2, 1-3, 1-4, 1-5.
+    assert model.behind == [0, 1, 2, 3, 2, 1]
+
+
+def test_standing_still_does_not_count_as_trailing():
+    model = Scripted(*(answer(1) for _ in range(5)))
+    guide = Guide(model)
+    for _ in range(5):
+        go(guide, snapshot(command=1))
+    assert model.behind == [0, 1, 1, 1, 1]
+
+
+@pytest.mark.parametrize("noise", [0.0, 0.02, 0.2])
+def test_the_gripper_never_opens_again_while_the_arm_trembles(noise):
+    """The arm stands still to grasp, and the model says "close" once. An older target may then be
+    the nearest again, but it is over."""
+    for seed in range(20):
+        chance = np.random.default_rng(seed)
+        targets = [5 + chance.normal(0, noise) for _ in range(60)]
+        guide = Guide(Scripted(*(answer(q, float(i < 30)) for i, q in enumerate(targets))))
+        openings = []
+        for i in range(60):
+            go(guide, snapshot(command=targets[max(0, i - 4)]))
+            openings.append(guide.opening)
+        assert np.count_nonzero(np.diff(openings)) == 1 and openings[-1] == 0
+
+
+def test_a_gripper_that_hangs_ends_the_trial(tmp_path, start, monkeypatch):
+    """The model would go on with the opening from before."""
+    from vla_fr5.session import GripperControl
+
+    age, count = GripperControl.age_s, [0]
+
+    def old(self, now):
+        count[0] += 1
+        return age(self, now) + 0.3 * (count[0] > 75)
+
+    monkeypatch.setattr(GripperControl, "age_s", old)
+    code, _, _ = start(
+        settings(), TRIAL[0], ("gripper gave no new position", 0, NO), ("Space: start", 0, QUIT)
+    )
+    assert code == 0 and "gripper gave" in results(tmp_path)[0]["ended"]
+
+
+@pytest.mark.parametrize("moment", ["Did it", "The model runs"])
+def test_ctrl_c_does_not_hide_a_trial(tmp_path, start, moment):
+    """A failed trial must not vanish, or 2 of 10 could look like 2 of 2."""
+    shown = []
+
+    def stop():
+        return any(moment in text for text in shown)
+
+    script = TRIAL if moment == "Did it" else TRIAL[:1]
+    monkey = lambda s, pictures, trials, guide, gripper: shown.append(  # noqa: E731
+        "Did it" if trials.stage.value == "verdict?" else
+        "The model runs" if trials.running else ""
+    )  # fmt: skip
+    code, text, _ = start(settings(), *script, stop=stop, watch=monkey)
+    trial = results(tmp_path)[0]
+    assert code == 0 and trial["counted"] is False and trial["success"] is None
+    assert "Nobody said" in trial["ended"] and "1 that were not counted" in text

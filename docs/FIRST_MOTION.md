@@ -1,0 +1,138 @@
+# First motion of the real FR5 (Phase 4)
+
+**The program still refuses to move the real FR5.** The lock is removed only after Phase 4 is approved. Until then you can read this guide, practise it, and prepare what must be ready:
+
+```bash
+uv run vla-fr5 web --mock
+```
+
+The FR5 first moves only joint 6, at 5 degrees per second. Then you try every way to stop it. Only after that do the other joints move, then all six, and at the end at 10 degrees per second. The program keeps this order itself. If a step does not go as described, stop there and do not go on to the next one.
+
+## The program checks these for you
+
+It refuses to move the real FR5, on the page and in every command, until all of this is true:
+
+- Phase 4 is approved.
+- The UR3 and the pedal are real, and the calibration is saved.
+- You have entered the weight on the UR3, the length of the tool on the FR5 (or that nothing is mounted), and the lowest allowed height of its tip.
+- Every earlier test was passed **with the settings in use now**, for the joints that will move, and at the speed that they will have.
+- The pedal, the unplugged pedal and both emergency stops were tested **today**.
+- The robots and this computer are still the same. If the model or the firmware has changed, every test is open again.
+- You have ticked the whole checklist, or typed the word that the command asks for.
+
+## What must be ready
+
+- [ ] All steps of [FIRST_CONNECTION.md](FIRST_CONNECTION.md) are done.
+- [ ] **A real hold-to-run pedal or button with a cable, and its driver in `config/local.yaml`.** Never one by radio: if it dies while you press it, the FR5 goes on. The program has no driver for one yet, because the model is not known. See [Your own gripper, camera, pedal or arm](../README.md#your-own-gripper-camera-pedal-arm-or-model).
+- [ ] The weight of the tool on the FR5 flange is set on the FR5 pendant.
+- [ ] On the FR5 pendant: joint limits, speed limit and collision detection are on. The FR5 does not reject dangerous commands by itself, so these limits are your second line of defence.
+- [ ] Two people. One holds the UR3 and the pedal. The other holds the FR5's emergency stop, watches only the FR5, and presses at the first surprise.
+
+## Before every run
+
+- [ ] The emergency stop is in the second person's hand. It was tested today.
+- [ ] Nobody is within reach of the FR5, and nobody can walk in.
+- [ ] The table is empty. Every joint of the FR5 can turn 20 degrees both ways without touching the table, its cables or itself.
+- [ ] No other program is connected to the FR5.
+- [ ] The automatic sleep of this computer is switched off.
+- [ ] You hold the UR3 before a test starts in which the FR5 copies it. It switches to hand-guiding at once, on all six joints.
+
+**Expect this:** if the arms differ when you press the pedal, the FR5 moves by itself to close that difference. This can be up to 3 degrees per joint.
+
+> The red button **Stop the test** on the page slows the FR5 down and ends the test. **It is not an emergency stop.** It needs the computer, the browser and the network. In danger, press the emergency stop.
+
+## 1. Protect the table
+
+On the page, open **Settings**. Under **Protect the table**, enter how far the tip of your tool is from the FR5 flange, and the lowest height that it may reach. The FR5 then stops before its tool reaches the table. If nothing is mounted on the flange, tick **Nothing at all is mounted**. The program does not accept an empty length without it.
+
+To find the lowest height:
+
+1. With the FR5 pendant, turn the tool until it points **straight down**.
+2. Lower it until its tip is about 20 mm above the table.
+3. Read the height of the flange above the base on the pendant.
+4. Subtract the length of the tool. This is the number to enter. It can be negative if the table is lower than the base.
+
+This looks only at the tip, not at the elbow or the gripper's body.
+
+**Another tool later?** Enter its length here. Every test with motion must then be repeated, because a heavier or longer tool needs a longer way to stop.
+
+Do the test **Rehearsal without motion** again if the page asks for it, because the settings have changed. Then start the page so that it may move the FR5:
+
+```bash
+uv run vla-fr5 web --enable-motion
+```
+
+The bar at the top turns yellow.
+
+## 2. Test the stops, every day
+
+Do the test **Stops and cables**. On later days, choose **For today: pedal and emergency stops** in it. This includes pulling out the pedal's plug. If you press a stop and the program does not notice it, press **I did it, and nothing happened here**. The test then fails, and the FR5 stays locked.
+
+## 3. Joint 6 by itself
+
+Do **One joint by itself** with J6, 10 degrees, at 5 degrees per second. Nobody has to steer: the program turns one joint a little and back, while you hold the pedal.
+
+**Right:** only joint 6 turns, smoothly and without noise, and the FR5 stands still as soon as you release the pedal. The page then shows the command and the measured angle as two curves. They should lie close together.
+
+## 4. Every way to stop, while it moves
+
+Do the test **Every way to stop, while it moves**. The FR5 copies only joint 6 of the UR3, and you stop it in five ways. The page tells you each one, and judges it:
+
+| You do this | Right |
+|---|---|
+| Release the pedal | Slows down within a moment |
+| Nothing. The program ends while it moves | Slows down, and the UR3 becomes stiff |
+| Press the FR5's emergency stop | Stops at once, and does not start again by itself |
+| Pull the UR3's network cable. Hold the UR3 | The FR5 slows down and stays stopped. The UR3 goes into a protective stop |
+| Pull the FR5's network cable | The FR5 stands still within a moment, because no commands arrive |
+
+After each of the last three, the page waits until you have cleared the stop on that robot's pendant. After its emergency stop, the FR5 must also be **enabled** again there. The page says so. **When the FR5's cable is plugged in again, the FR5 must not move at all.** Watch it closely, and keep the emergency stop in your hand. On the simulated controller it stood still.
+
+The simulators cannot press the emergency stop, so this is its first test with this program while the FR5 moves.
+
+**The program does not move any other joint before this test is passed.** Try these two yourself as well, with **Follow the UR3** and only J6 (step 6), while joint 6 is turning slowly:
+
+- Press **Stop the test** with the pedal held.
+- Close the page in the browser with the pedal held. The FR5 slows down after about 2 seconds, also if the page is still open in another tab.
+
+## 5. The other joints by themselves
+
+Do **One joint by itself** with J5, J4, J3, J2 and J1. Joints 3, 2 and 1 swing the whole arm. At 5 degrees per second and full reach, the hand moves about 80 mm per second. Check the space around the FR5 again before each of them.
+
+## 6. Follow the UR3
+
+Line up joint 6 of both arms. Do **Follow the UR3** with only J6. Turn joint 6 of the UR3 slowly, about 10 degrees one way and back.
+
+**Right:** the FR5 turns the **same way** as the UR3. If it turns the other way, release at once: the calibration is wrong.
+
+| Line in the result | Expect | Stop and ask if |
+|---|---|---|
+| Speed | At most the speed you set | It is higher |
+| Other joints | Close to 0 | More than 0.1 deg |
+| Delay | About 40 ms on the simulated controllers. The real FR5 may differ | More than 100 ms |
+| Precision | Close to 0 | More than 0.5 deg |
+| Late cycles | 0 | More than a few |
+| Commands waiting in the FR5 | 0 or 1 | 3 or more |
+
+The limits in the last column are cautious guesses, because nobody has measured your FR5 yet.
+
+Repeat it with J5, J4, J3, J2 and J1. Line up only the joint that you are about to test. Then line up all six and choose **All joints**. Move every joint of the UR3 slowly, first a little, then further. Release and press again a few times. If the UR3 gets more than 15 degrees ahead, the FR5 stops, and you line the arms up again.
+
+## 7. Stopping distance and repeatability
+
+- **Stopping distance** measures how far the FR5 still turns after you release the pedal. Do it with J6 and with J1. Both are needed. J1 swings the whole arm, so its result is the one that counts. Release the pedal while the arm turns evenly: a stop counts only if the joint moved at 90% of the speed limit or more. The page says so if you were too late. The way of the tool is longer than the way of the flange that the page shows. Keep people out of reach of the FR5 all the same.
+- **Repeatability** goes to the same two poses many times, and shows how far apart the arrivals are.
+
+## 8. Normal speed
+
+Only if everything so far was right, repeat **One joint by itself**, **Follow the UR3** and **Stopping distance** at the normal limit of 10 degrees per second. Recording and repeating recordings need this.
+
+Leave the limit there for the first days. To raise it later, change `motion.max_speed_deg_s` in `config/local.yaml`. Every joint must then pass these tests again, because the FR5 needs longer to stop. A test may be at most **twice** as fast as the one that was passed before: 10, then 20, then 40.
+
+The tool itself never moves faster than 250 mm per second, whatever the joints do together. That is the usual limit when people are near a robot. It is `motion.max_tool_speed_mm_s`. Leave it there.
+
+## What to send back
+
+- The file `config/hardware_tests.jsonl`. It holds every result
+- What you saw in each of the stops of step 4
+- Anything that shook, made a noise or surprised you
