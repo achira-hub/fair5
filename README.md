@@ -11,12 +11,10 @@
 
 ## How it works
 
-```mermaid
-flowchart LR
-    A["1. Show<br/>Move the UR3 by hand,<br/>the FR5 copies it"] --> B["2. Record<br/>Joint angles and<br/>camera pictures"]
-    B --> C["3. Train<br/>pi0.5 or GR00T<br/>on a GPU computer"]
-    C --> D["4. Run<br/>The model moves<br/>the FR5"]
-```
+1. **Show.** Move the UR3 by hand. The FR5 copies it.
+2. **Record.** Joint angles and camera pictures are saved with every demonstration.
+3. **Train.** An AI model, pi0.5 or GR00T, learns from them on a GPU computer.
+4. **Run.** The model moves the FR5 by itself.
 
 The task can be anything that one arm with a gripper can do. You describe it in a sentence, such as "Put the red cube in the blue bowl."
 
