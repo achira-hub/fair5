@@ -69,11 +69,11 @@ def parts(config: Config, settings: Path, calibration: Path) -> list[Part]:
     for name, camera in config.cameras.items():
         device = str(camera.options.get("device", ""))
         if drivers.is_mock(camera.driver):
-            todo = "Enter it on the Settings page, or see USB cameras in README.md"
+            todo = "Enter it on the Settings page, or see USB cameras in docs/REFERENCE.md"
             found.append(Part(f"Camera {name}", "stand-in", "made up", todo))
         else:
             found.append(Part(f"Camera {name}", "ok", device or camera.driver))
-    own = "It needs a small driver for your model, see README.md"
+    own = "It needs a small driver for your model, see docs/REFERENCE.md"
     for name, driver in (
         ("Pedal", config.inputs.hold.driver), ("Gripper", config.gripper.driver),
         ("Gripper input", config.inputs.gripper.driver),

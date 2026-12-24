@@ -114,7 +114,7 @@ The page always names the next step. It remembers what was tested, and when a se
 
 1. **Both robots, only reading:** [First connection](FIRST_CONNECTION.md). It ends with a saved calibration.
 2. **Cameras:** enter them on the **Settings** page. Fix them so that nobody can move them by accident. The test **Cameras** saves how they look now, and finds a camera that was moved later.
-3. **Pedal and gripper:** buy only a pedal with a cable. Each needs a small driver for your model, see [Your own gripper, camera, pedal, arm or model](../README.md#your-own-gripper-camera-pedal-arm-or-model).
+3. **Pedal and gripper:** buy only a pedal with a cable. Each needs a small driver for your model, see [Your own gripper, camera, pedal, arm or model](REFERENCE.md#your-own-gripper-camera-pedal-arm-or-model).
 4. **First motion of the FR5:** [First motion](FIRST_MOTION.md). The program refuses this until phase 4 is approved.
 
 **You should see:** the overview of the page says `Next: Test recording`, and `uv run vla-fr5 status` names no stand-in any more.

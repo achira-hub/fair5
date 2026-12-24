@@ -76,7 +76,7 @@ The project has about 18,000 lines without the tests. If you cannot read everyth
 | What must be true before real motion | `gate.py`, `bench/history.py` |
 | Mathematics | `mapping.py`, `trajectory.py`, `kinematics.py` |
 | Limits and defaults | `config/default.yaml`, `config.py` |
-| Guides that people follow beside the robot | `docs/FIRST_CONNECTION.md`, `docs/FIRST_MOTION.md`, `docs/GUIDE.md`, `README.md` |
+| Guides that people follow beside the robot | `docs/FIRST_CONNECTION.md`, `docs/FIRST_MOTION.md`, `docs/GUIDE.md`, `docs/REFERENCE.md`, `README.md` |
 | Hardware tests | `bench/` |
 | Page | `web/`, with `web/static/` |
 | Recording and checks | `session.py`, `record.py`, `recorder.py`, `store.py`, `camera.py`, `validate.py`, `episodes.py`, `replay.py` |
@@ -92,7 +92,7 @@ The project has about 18,000 lines without the tests. If you cannot read everyth
 **Step 3. Look hardest at the newest code.** The last change fixed 20 findings at once, and only its author has looked at it. Read it in the copy:
 
 ```bash
-git diff 5241927 -- src training sim docs
+git diff b4a0b04 -- src training sim docs
 ```
 
 A fix can be wrong, incomplete, or break something else. Two of these did: a new check refused movements that were allowed, and only the simulators noticed. And an `ssh` command that should end when its port is taken went on running. Ask of each change: does it work on every path, what new way to fail does it bring, and can it stop a person from working safely, so that they look for a way around it? The changes are:

@@ -1,6 +1,6 @@
 # Running a trained model on the FR5: research, design and test results
 
-Date: 23 December 2026. How to use it is in the [main guide](../README.md#run-a-trained-model) and the [step-by-step guide](GUIDE.md). This page says why it is built this way.
+Date: 23 December 2026. How to use it is in the [reference](REFERENCE.md#run-a-trained-model) and the [step-by-step guide](GUIDE.md). This page says why it is built this way.
 
 **Goal:** pi0.5 or GR00T N1.7, fine-tuned on our recordings, moves the FR5. The model runs on a GPU computer, and the FR5 stays behind the same safety checks as in teleoperation.
 

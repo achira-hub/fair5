@@ -23,7 +23,7 @@ It refuses to move the real FR5, on the page and in every command, until all of 
 ## What must be ready
 
 - [ ] All steps of [FIRST_CONNECTION.md](FIRST_CONNECTION.md) are done.
-- [ ] **A real hold-to-run pedal or button with a cable, and its driver in `config/local.yaml`.** Never one by radio: if it dies while you press it, the FR5 goes on. The program has no driver for one yet, because the model is not known. See [Your own gripper, camera, pedal or arm](../README.md#your-own-gripper-camera-pedal-arm-or-model).
+- [ ] **A real hold-to-run pedal or button with a cable, and its driver in `config/local.yaml`.** Never one by radio: if it dies while you press it, the FR5 goes on. The program has no driver for one yet, because the model is not known. See [Your own gripper, camera, pedal or arm](REFERENCE.md#your-own-gripper-camera-pedal-arm-or-model).
 - [ ] The weight of the tool on the FR5 flange is set on the FR5 pendant.
 - [ ] On the FR5 pendant: joint limits, speed limit and collision detection are on. The FR5 does not reject dangerous commands by itself, so these limits are your second line of defence.
 - [ ] Two people. One holds the UR3 and the pedal. The other holds the FR5's emergency stop, watches only the FR5, and presses at the first surprise.

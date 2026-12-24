@@ -114,7 +114,7 @@ def _load_sdk(sdk_path: str | None) -> Any:
     except ImportError as e:
         raise DriverError(
             f"the FAIRINO SDK was not found ({e}). Fetch the version that matches the FR5 "
-            "firmware (see README) and set follower.options.sdk_path to its folder."
+            "firmware (see docs/REFERENCE.md) and set follower.options.sdk_path to its folder."
         ) from e
 
 
