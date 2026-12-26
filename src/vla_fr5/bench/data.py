@@ -359,7 +359,8 @@ def _line_up(b: Bench, config: Config, talk: Talk, e: Episode, run: int, times: 
         talk.pressed()
         talk.now(
             "Bring the FR5 to the start of the episode",
-            f"Repetition {run} of {times}. Use its pendant. The faint arm shows the start, and the "
+            f"Repetition {run} of {times}. {b.how('Use its pendant.', 'Use the orange sliders.')} "
+            "The faint arm shows the start, and the "
             f"table shows how far each joint still has to turn. {tolerance:g} degrees are close "
             "enough.",
             buttons,
@@ -370,7 +371,10 @@ def _line_up(b: Bench, config: Config, talk: Talk, e: Episode, run: int, times: 
 
 def _back(b: Bench, config: Config, talk: Talk, episode: Episode) -> bool:
     """Ready for the next repetition? The way back is offered only with an open gripper."""
-    buttons = {"self": "I bring it back with the pendant", "end": "Finish"}
+    buttons = {
+        "self": b.how("I bring it back with the pendant", "I bring it back with the sliders"),
+        "end": "Finish",
+    }
     text = "Then put the objects back."
     if episode.action[-1, GRIPPER] > OPEN:
         buttons = {"back": "Go back the same way, while I hold the pedal", **buttons}

@@ -115,10 +115,18 @@ def session_live(
     now = time.monotonic()
     state, reason = State(int(s["state"])), Reason(int(s["reason"]))
     limits = limits or JointLimits.from_config(config.limits)
+    hold, apart = bool(s["hold"]), False
     if state is State.FOLLOWING or reason is Reason.RELEASED:
         why = ""
     elif reason is Reason.MISALIGNED:
-        why = "The arms are not lined up. The table shows which joints still have to turn."
+        # It was so when the pedal was pressed. What counts for the person is how it is now.
+        off = np.abs(s["target_deg"] - s["follower_deg"]).max()
+        apart = bool(off > config.safety.align_tolerance_deg)
+        if source == "UR3":
+            why = "The arms are not lined up." if apart else "The arms are lined up now."
+        else:
+            why = "The FR5 is not at the start yet." if apart else "The FR5 is at the start now."
+        why += " The table shows which joints still have to turn." if apart else ""
     else:
         why = explain(
             reason, s["target_deg"], s["follower_deg"], limits, config.safety.align_tolerance_deg,
@@ -126,7 +134,9 @@ def session_live(
         )  # fmt: skip
     out = {
         "target": s["target_deg"], "follow": s["follower_deg"], "fr5": s["actual_deg"],
-        "state": state.name, "hold": bool(s["hold"]), "dry": bool(s["dry_run"]),
+        "state": state.name, "hold": hold, "dry": bool(s["dry_run"]),
+        # A press that was refused never counts later. The person has to release first.
+        "again": hold and state is State.IDLE, "apart": apart,
         "gripper": gripper, "late": int(s["missed"]), "age_ms": (now - s["follower_t"]) * 1000,
         "cycle": int(s["cycle"]), "t": s["t"],
         "why": why,

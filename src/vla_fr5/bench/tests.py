@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from .. import drivers
 from ..config import Config, ConfigError
-from . import data, model, motion, safety, setup
+from . import calibration, data, model, motion, safety, setup
 from .setup import Bench
 from .talk import Talk, Verdict
 
@@ -106,8 +106,8 @@ TESTS = (
     Test(
         "calibration", "Set up", "Calibration",
         "Finds out how the joints of the UR3 belong to those of the FR5. You bring both arms into "
-        "the same pose, three times.",
-        setup.calibration, uses=("mapping",), needs=("state", "joints"),
+        "the same pose, three times. A picture shows each step.",
+        calibration.calibration, uses=("mapping",), needs=("state", "joints"),
         must=tuple(f"J{j}" for j in ALL),
         fields=(
             {"name": "exact", "label": "The bases are mounted at different angles",

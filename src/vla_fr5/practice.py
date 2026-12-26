@@ -206,6 +206,11 @@ class PracticeCamera(MockCamera):
         self._noise = np.random.default_rng(number)
         self._poses: deque[tuple[float, Array, float]] = deque(maxlen=60)
 
+    def connect(self) -> None:
+        # Loads OpenCV, which can take a second. Later it would look like a slow camera.
+        self._draw(self._panel.arm("fr5"), self._panel["gripper"])
+        super().connect()
+
     def read(self) -> Frame:
         frame = super().read()
         self._poses.append((frame.t, self._panel.arm("fr5"), self._panel["gripper"]))

@@ -1,4 +1,4 @@
-import { h, mark, rich, fixed, signed, get, post, panel, holdButton } from "./util.js";
+import { h, mark, rich, fixed, signed, get, post, panel, holdButton, stepButton } from "./util.js";
 import { Stage } from "./arms.js";
 import { lineChart, legend, targetChart } from "./charts.js";
 import { lookPage, trialsPage, settingsPage } from "./pages.js";
@@ -78,7 +78,9 @@ function chrome() {
   }
   nav.replaceChildren(...parts);
   nav.scrollTop = at;
-  $("practice").hidden = !(s.practice && kind === "test");
+  // Not beside a checklist: there is nothing to do with the arms, and it would hide the button.
+  const checks = running() && kind === "test" && app.run.test === name && app.run.now?.checks.length;
+  $("practice").hidden = !(s.practice && kind === "test") || Boolean(checks);
 }
 
 export function stateOf(t) {
@@ -192,16 +194,16 @@ function runView(t, run) {
   const canvas = h("canvas", { "aria-label": "Drawing of the arms" }), stage = new Stage(canvas);
   const now = h("div", { class: "now", "aria-live": "assertive" }), status = h("div", { class: "status" });
   const why = h("p", { class: "notice", hidden: true }), bar = h("progress", { hidden: true, max: "1" });
-  const joints = h("div", {}), views = h("div", { class: "views" }), results = h("section", { class: "sheet tight", hidden: true });
+  const joints = h("div", {}), under = h("div", { class: "under" }), beside = h("div", { class: "sheet", hidden: true }), views = h("div", { class: "views" }), results = h("section", { class: "sheet tight", hidden: true });
   const ur3Key = h("span", { class: "key", style: { "--c": "var(--ur3)" } }, "UR3"), fr5Key = h("span", { class: "key", style: { "--c": "var(--fr5)" } }, "FR5");
   const ghost = h("span", { class: "key", hidden: true, style: { "--c": "var(--ur3)", "--o": 0.35 } }, "where the FR5 should be");
   const log = h("pre", {}), box = h("div", { class: "stage", hidden: true }, canvas, h("div", { class: "legend" }, ur3Key, fr5Key, ghost));
+  const steps = h("ol", { class: "steps", hidden: true });
   const dry = ["rehearsal", "dry_run"].includes(t.name) || run.dry;
   const pedal = !app.state.practice && app.state.config.screen_pedal && dry
     ? h("div", { class: "row" }, holdButton({ id: "screen-pedal" }, "Hold: pedal for dry runs", "pedal"), h("span", { class: "quiet small" }, "It can never move the real FR5.")) : null;
   main.replaceChildren(
-    h("div", { class: "lead" }, h("p", { class: "quiet" }, t.title)),
-    h("div", { class: "run" }, h("div", { class: "column" }, h("div", { class: "sheet" }, now, pedal || "", bar, status, why), views, results), h("div", { class: "lead" }, box, joints)),
+    h("div", { class: "run" }, h("div", { class: "column" }, h("div", { class: "sheet" }, h("p", { class: "quiet small" }, t.title), steps, now, pedal || "", bar, status, why), joints, results), h("div", { class: "column" }, beside, box, under, views)),
     h("details", {}, h("summary", { class: "quiet" }, "Details"), log));
 
   let buttons = [];
@@ -211,6 +213,7 @@ function runView(t, run) {
     const ticks = n.checks.map((text) => ({ box: h("input", { type: "checkbox", onchange: update }), text }));
     buttons = Object.entries(n.buttons).map(([key, label], i) => h("button", { type: "button", class: i === 0 && key !== "skip" ? "main" : "", onclick: () => press(n, key, ticks) }, label, h("kbd", {}, i + 1)));
     function update() { const all = ticks.every((x) => x.box.checked); if (ticks.length && buttons[0]) buttons[0].disabled = !all; }
+    main.classList.toggle("asks", ticks.length > 0);
     now.replaceChildren(h("h2", {}, n.title), n.text && h("p", { class: n.text.includes("\n") ? "notice" : "" }, n.text),
       ticks.length ? h("ol", {}, ticks.map((x) => h("li", {}, h("label", { class: "tick" }, x.box, x.text)))) : "", h("div", { class: "buttons" }, buttons));
     update();
@@ -224,20 +227,35 @@ function runView(t, run) {
   const pictures = new Pictures(views, t.name === "replay");
   const live = () => {
     const v = run.live;
-    if (v.fr5 || v.ur3) { box.hidden = false; stage.show(v); ghost.hidden = !(v.target || v.follow); ur3Key.hidden = !v.ur3; fr5Key.hidden = !v.fr5; }
+    const guide = v.guide, alone = guide && guide.stage !== "compare" ? guide.stage : null;
+    if (v.fr5 || v.ur3 || guide?.goal) {
+      box.hidden = false; stage.show(v);
+      ur3Key.hidden = !v.ur3 || alone === "fr5"; fr5Key.hidden = !v.fr5 || alone === "ur3";
+      ghost.hidden = alone ? !(guide.goal && v[alone]) : !(v.target || v.follow);
+      ghost.textContent = alone ? "how it should stand" : "where the FR5 should be";
+      ghost.style.setProperty("--c", `var(--${alone || "ur3"})`);
+    }
+    steps.hidden = !guide;
+    if (guide) steps.replaceChildren(...stages(guide));
     const words = [];
-    if (v.state) words.push(h("b", { class: v.state === "FOLLOWING" ? "on" : "" }, STATES[v.state]));
+    if (v.state) words.push(h("b", { class: v.state === "FOLLOWING" ? "on" : v.again ? "far" : "" }, v.again ? "Release the pedal, then hold it again" : STATES[v.state]));
     if (v.hold != null) words.push(h("span", { class: v.hold ? "on" : "" }, v.hold ? "Pedal held" : "Pedal released"));
     if (v.gripper != null) words.push(h("span", {}, `Gripper ${Math.round(v.gripper * 100)}% open`));
     if (v.steps) words.push(h("span", {}, `${v.steps} steps, ${v.dropped} pictures dropped`));
     if (v.saving) words.push(h("span", {}, "Saving"));
     if (v.start) words.push(h("span", { class: v.start.includes("OK") ? "near" : "far" }, v.start));
     if (v.late > 3) words.push(h("span", { class: "quiet" }, `${v.late} late cycles`));
-    for (const [arm, a] of Object.entries(v.arms || {})) words.push(h("span", { class: a.problem ? "far" : "" }, `${arm.toUpperCase()}: ${a.problem || `${a.rate} readings a second`}`));
+    for (const [arm, a] of Object.entries(v.arms || {})) if (a.problem || !guide) words.push(h("span", { class: a.problem ? "far" : "" }, `${arm.toUpperCase()}: ${a.problem || `${a.rate} readings a second`}`));
     status.replaceChildren(...words);
-    why.hidden = !v.why; why.textContent = v.why || "";
+    why.hidden = !v.why; why.textContent = (v.why || "") + (v.apart && v.ur3 && app.state.practice ? ' In practice, press "Same pose as FR5" at the bottom.' : "");
     bar.hidden = v.progress == null; if (v.progress != null) bar.value = Math.min(1, v.progress / v.length);
-    joints.replaceChildren(jointTable(v));
+    // The question is about these values, so they take the place of the picture.
+    beside.hidden = !v.calibration;
+    if (v.calibration) box.hidden = true;
+    // Otherwise the table stands where it is seen without scrolling: under the picture, or on the
+    // left if the picture needs the room, or the cameras do.
+    const place = v.calibration ? beside : guide || views.childElementCount ? joints : under;
+    for (const el of [joints, under, beside]) el.replaceChildren(...(el === place ? [jointTable(v)] : []));
     pictures.facts(v.cameras);
   };
   instruct(); list(); log.textContent = run.log.join("\n"); live(); pictures.update(run.pictures);
@@ -250,13 +268,27 @@ function runView(t, run) {
       if (e.type === "say") log.textContent = run.log.join("\n");
       if (e.type === "done") show();
     },
-    leave: () => { pictures.end(); pedal?.firstChild.hold(false); },
+    leave: () => { pictures.end(); pedal?.firstChild.hold(false); main.classList.remove("asks"); },
   };
 }
 
+// Where the calibration is now. Three poses, and three things to do in each.
+const STAGES = [["ur3", "UR3"], ["fr5", "FR5"], ["compare", "Compare"]];
+function stages(g) {
+  const at = STAGES.findIndex(([name]) => name === g.stage);
+  return Array.from({ length: g.poses }, (_, i) => h("li", {}, i + 1 < g.pose && mark("ok"), `Pose ${i + 1}`,
+    i + 1 === g.pose && STAGES.map(([, label], k) => h("span", { class: k < at ? "done" : k === at ? "here" : "", "aria-current": k === at ? "step" : null }, label))));
+}
+const JOINT_NAMES = ["base", "shoulder", "elbow", "wrist 1", "wrist 2", "wrist 3"];
+
 function jointTable(v) {
   if (v.calibration) return h("table", { class: "joints" }, h("tr", {}, ["Joint", "Sign", "Offset", "Poses agreed within"].map((x) => h("th", {}, x))), v.calibration.sign.map((s, i) => h("tr", {}, h("td", {}, `J${i + 1}`), h("td", { class: s < 0 ? "far" : "" }, s > 0 ? "+1" : "−1"), h("td", { class: v.calibration.offset_deg[i] ? "far" : "" }, `${fixed(v.calibration.offset_deg[i])}°`), h("td", {}, `${fixed(v.calibration.leftover_deg[i])}°`))));
-  if (v.moved) return h("table", { class: "joints" }, h("tr", {}, ["Joint", "UR3 turned", "", "FR5 turned", ""].map((x) => h("th", {}, x))), v.moved.ur3.map((_, i) => h("tr", {}, h("td", {}, `J${i + 1}`), ["ur3", "fr5"].map((arm) => { const x = v.moved[arm][i], share = Math.min(1, Math.abs(x) / (v.asked_deg * 1.4)); return [h("td", { class: `n ${Math.abs(x) >= v.asked_deg * 0.8 ? "near" : ""}` }, `${signed(x, 0)}°`), h("td", {}, h("div", { class: "meter" }, h("i", { class: "fill", style: { "--c": `var(--${arm})`, width: `${share * 100}%` } }), h("i", { class: "goal", style: { left: `${100 / 1.4}%` } })))]; }))));
+  if (v.guide) {
+    const g = v.guide, q = v[g.stage];
+    if (!g.turn || !q) return "";
+    return h("table", { class: "joints" }, h("tr", {}, h("th", {}, "Joint"), h("th", { class: "n" }, `${g.stage.toUpperCase()} now`), h("th", { class: "n" }, "Goal"), h("th", { class: "n" }, "Still to turn")),
+      q.map((x, i) => { const near = Math.abs(g.turn[i]) <= g.close; return h("tr", { class: g.joint === i ? "here" : "" }, h("td", {}, `J${i + 1} `, h("span", { class: "quiet small" }, JOINT_NAMES[i])), h("td", { class: "n" }, `${fixed(x)}°`), h("td", { class: "n" }, `${fixed(g.goal[i], 0)}°`), h("td", { class: `n ${near ? "near" : "far"}` }, near ? "good" : `${signed(g.turn[i], 0)}°`)); }));
+  }
   if (!v.fr5 && !v.ur3) return "";
   const c = app.state.config, turn = v.turn || (v.target && v.fr5 ? v.target.map((x, i) => x - v.fr5[i]) : null);
   const allowed = v.allowed ?? c.tolerance;
@@ -353,7 +385,9 @@ const practice = {
       const out = h("output", {}), input = h("input", { type: "range", min: "-180", max: "180", step: "0.5", "aria-label": `${arm} joint ${j}` });
       input.addEventListener("input", () => { this.dragging = [`${arm}_${j}`, Date.now()]; out.textContent = `${fixed(+input.value, 0)}°`; panel({ [`${arm}_${j}`]: +input.value }); });
       this.sliders[`${arm}_${j}`] = [input, out];
-      return h("label", {}, `J${j}`, input, out);
+      // One pixel of the slider is some degrees. These two are for the exact position.
+      const turn = (deg) => stepButton({ "aria-label": `${arm} joint ${j} by ${deg} degrees` }, deg < 0 ? "−" : "+", () => { input.value = +input.value + deg; input.dispatchEvent(new Event("input")); });
+      return h("div", { class: "slider" }, h("span", {}, `J${j}`), turn(-5), input, turn(5), out);
     };
     const toggle = (name, label, on = 1) => { const b = h("button", { type: "button", "aria-pressed": "false", onclick: () => panel({ [name]: b.getAttribute("aria-pressed") === "true" ? 1 - on : on }) }, label); this.toggles[name] = [b, on]; return b; };
     const copy = (from, to) => () => panel(Object.fromEntries([1, 2, 3, 4, 5, 6].map((j) => [`${to}_${j}`, app.panel[`${from}_${j}`]])));
@@ -363,9 +397,11 @@ const practice = {
     const cameras = app.state.config.cameras;
     $("practice").replaceChildren(
       h("div", { class: "arms" },
-        h("div", { class: "ur3" }, h("div", { class: "row small" }, h("b", {}, "UR3, moved by hand"), toggle("wave", "Move by itself"), h("button", { type: "button", onclick: copy("fr5", "ur3") }, "Same pose as the FR5"), toggle("ur3_stop", "Emergency stop"), toggle("ur3_cable", "Pull its cable", 0)), h("div", { class: "sliders" }, [1, 2, 3, 4, 5, 6].map((j) => slider("ur3", j)))),
-        h("div", { class: "fr5" }, h("div", { class: "row small" }, h("b", {}, "FR5, moved with its pendant"), h("button", { type: "button", onclick: copy("ur3", "fr5") }, "Same pose as the UR3"), toggle("fr5_stop", "Emergency stop"), toggle("fr5_cable", "Pull its cable", 0)), h("div", { class: "sliders" }, [1, 2, 3, 4, 5, 6].map((j) => slider("fr5", j)))),
+        h("div", { class: "ur3" }, h("div", { class: "row small" }, h("b", {}, "UR3"), toggle("wave", "Move by itself"), h("button", { type: "button", onclick: copy("fr5", "ur3") }, "Same pose as FR5"), toggle("ur3_stop", "Emergency stop"), toggle("ur3_cable", "Pull cable", 0)), h("div", { class: "sliders" }, [1, 2, 3, 4, 5, 6].map((j) => slider("ur3", j)))),
+        h("div", { class: "fr5" }, h("div", { class: "row small" }, h("b", {}, "FR5"), h("button", { type: "button", onclick: copy("ur3", "fr5") }, "Same pose as UR3"), toggle("fr5_stop", "Emergency stop"), toggle("fr5_cable", "Pull cable", 0)), h("div", { class: "sliders" }, [1, 2, 3, 4, 5, 6].map((j) => slider("fr5", j)))),
         h("div", { class: "side" }, this.pedal, h("div", { class: "row" }, latch, toggle("pedal_cable", "Unplug it", 0)), h("div", { class: "row" }, holdButton({}, "Gripper", "squeeze"), h("select", { "aria-label": "Cover a camera", onchange: (e) => panel({ covered: +e.target.value }) }, h("option", { value: "0" }, "Cover no camera"), cameras.map((c, i) => h("option", { value: String(i + 1) }, `Cover ${c}`)))))));
+    // The rest of the page has to know how much room is left above it.
+    new ResizeObserver(() => document.documentElement.style.setProperty("--panel", `${$("practice").offsetHeight}px`)).observe($("practice"));
     this.update();
   },
   update() {

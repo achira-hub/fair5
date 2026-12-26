@@ -120,7 +120,8 @@ def run(b: Bench, talk: Talk) -> Verdict:
         state = [t.stage, t.number, t.task, near == "start pose OK"]
         if state != shown and t.stage is not Stage.FINISHED:
             shown = state
-            bring = "Bring the FR5 to the start pose with its pendant, and place the objects."
+            hand = b.how("with its pendant", "with the orange sliders")
+            bring = f"Bring the FR5 to the start pose {hand}, and place the objects."
             if near == "start pose OK":
                 bring = "The start pose is right. Place the objects."
             title, text = {

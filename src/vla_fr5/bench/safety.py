@@ -24,6 +24,8 @@ APART_DEG = 10.0
 FEW = 3
 """Late cycles that mean nothing yet."""
 SKIP = {"skip": "Skip this test"}
+AGAIN = 'Press "Emergency stop" beside {} at the bottom again'
+"""In practice, where a stop is a button on the page."""
 NOTHING = {"nothing": "I did it, and nothing happened here"}
 """Without this button, a stop that the program does not notice could only be skipped."""
 IGNORED = "it was not noticed. Do not let the FR5 move before this is clear"
@@ -43,12 +45,14 @@ def stops(b: Bench, talk: Talk) -> Verdict:
     _pedal(b, talk)
     _emergency_stop(
         b, talk, "fr5", "Press the emergency stop of the FR5",
-        "Release it again, and clear the stop on the FR5's pendant",
+        b.how("Release it again, and clear the stop on the FR5's pendant", AGAIN.format("FR5")),
     )  # fmt: skip
     _emergency_stop(
         b, talk, "ur3", "Press the emergency stop of the UR3",
-        "Release it again. On the UR3's pendant, clear the stop, switch the arm on and release "
-        "the brakes",
+        b.how(
+            "Release it again. On the UR3's pendant, clear the stop, switch the arm on and release "
+            "the brakes", AGAIN.format("UR3"),
+        ),
     )  # fmt: skip
     if b.params.get("what") != "daily":
         _cable(b, talk, "ur3", "UR3")
@@ -119,7 +123,7 @@ def _pedal(b: Bench, talk: Talk) -> None:
             "Pedal", "ok",
             f"{PRESSES} presses and releases seen, never older than {slowest * 1000:.0f} ms",
         )  # fmt: skip
-        match _pull_out(talk, pedal, limit):
+        match _pull_out(b, talk, pedal, limit):
             case "skip":
                 return talk.result("Pedal unplugged", "skip", "not tested")
             case "nothing":
@@ -157,7 +161,7 @@ def _by_radio(talk: Talk) -> bool:
     return answer == "radio"
 
 
-def _pull_out(talk: Talk, pedal: Button, limit: float) -> str:
+def _pull_out(b: Bench, talk: Talk, pedal: Button, limit: float) -> str:
     """The button that was pressed, "gone", or "released" if nothing was proved."""
     held, pressed_at = read_pedal(pedal).pressed, float("-inf")
 
@@ -165,6 +169,7 @@ def _pull_out(talk: Talk, pedal: Button, limit: float) -> str:
         talk.now(
             "Hold the pedal down and pull out its plug",
             ("" if held else "THE PEDAL IS NOT PRESSED NOW. Press it first. ")
+            + b.how("", 'In practice, press "Keep it held", then "Unplug it" at the bottom. ')
             + "A pedal that is gone must never count as pressed. Otherwise the FR5 could go on "
             "moving. Watch the light of the pedal on this page while you pull.",
             {"nothing": "The plug is out, and the pedal still counts as pressed", **SKIP},
@@ -240,6 +245,7 @@ def _emergency_stop(b: Bench, talk: Talk, arm: str, press: str, clear: str) -> N
         if stopped():
             return talk.result(label, "fail", f"it is stopped already. {clear}, and start again")
         text = "Nothing is moving, so this is a test of the signal."
+        text += b.how("", f" In practice, its button is at the bottom, beside {arm.upper()}.")
         if answer := _until(talk, press, text, stopped, {**NOTHING, **SKIP}):
             return _not_seen(talk, label, answer)
 
@@ -275,7 +281,8 @@ def _cable(b: Bench, talk: Talk, arm: str, robot: str) -> None:
             return talk.result(label, "fail", text)
         if answer := _until(
             talk, f"Pull out the network cable of the {robot}",
-            "At the robot or at this computer. The program must notice that its data is old.",
+            b.how("At the robot or at this computer.", 'Press "Pull cable" at the bottom.')
+            + " The program must notice that its data is old.",
             lambda: unchanged(True, SILENT_S), {**NOTHING, **SKIP},
         ):  # fmt: skip
             return _not_seen(talk, label, answer)
@@ -288,7 +295,8 @@ def _cable(b: Bench, talk: Talk, arm: str, robot: str) -> None:
         with Arms(b.config, (arm,)):
             pass
 
-    if _until(talk, "Plug the cable in again", "This can take some seconds.",
+    hint = b.how("", ' In practice, press "Pull cable" again.')
+    if _until(talk, "Plug the cable in again", f"This can take some seconds.{hint}",
               lambda: _connects(again)):  # fmt: skip
         talk.result(label, "warn", "noticed, but the connection did not come back")
     return None

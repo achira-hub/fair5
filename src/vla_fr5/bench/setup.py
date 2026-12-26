@@ -13,21 +13,12 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from .. import drivers
-from ..calibrate import (
-    ASKED_MOVE_DEG,
-    MIN_MOVE_DEG,
-    CalibrationError,
-    compare,
-    read_still,
-    save,
-    unusual,
-)
 from ..camera import Cameras
 from ..check import FAILED, OK, Report, run_check
 from ..config import CALIBRATION, PROJECT_ROOT, Config
 from ..controller import Reason, State
 from ..interfaces import Array, DriverError, Frame
-from ..mapping import JointLimits, JointMapping
+from ..mapping import JointLimits
 from ..messages import explain
 from ..session import TeleopSession
 from .arms import NAMES, Arms
@@ -40,8 +31,8 @@ TURNED_DEG = 15.0
 """A joint that turned this far was meant. A smaller movement may be a shaking hand."""
 CLEARLY = 2.0
 """And this many times farther than any other joint."""
-EYE_DEG, WRONG_DEG = 5.0, 10.0
-"""How well two arms can be brought into the same pose by eye, and what is more than that."""
+STILL_S, STILL_DEG = 0.5, 0.5
+"""Before the next joint is asked for, the arm moves less than this for so long."""
 DARK = 0.5
 """A covered camera gets darker than this share of its picture before."""
 MOVED_PX = 4.0
@@ -72,6 +63,10 @@ class Bench:
     """The FR5 got a command in this test."""
     facts: dict[str, Any] = field(default_factory=dict)
     """Goes into the verdict, however the test ends."""
+
+    def how(self, real: str, practice: str) -> str:
+        """What to do with the hands. On the screen there is no pendant and no cable."""
+        return real if self.panel is None else practice
 
 
 def _history() -> History:
@@ -197,11 +192,18 @@ def state(b: Bench, talk: Talk) -> Verdict:
             talk.live(**arms.live())
 
         key = talk.choose(
-            "Compare these numbers with both pendants",
-            "Do both pendants show the same angles for every joint? Move an arm a little by hand: "
-            "the picture and the numbers should follow at once.",
-            {"same": "All numbers are the same", "different": "Some are different",
-             "end": "Only look, then finish"},
+            b.how("Compare these numbers with both pendants", "Drag a slider, and watch the arms"),
+            b.how(
+                "Do both pendants show the same angles for every joint? Move an arm a little by "
+                "hand: the picture and the numbers should follow at once.",
+                "The picture and the numbers should follow at once. With real robots, you compare "
+                "them with both pendants.",
+            ),
+            {
+                "same": b.how("All numbers are the same", "They follow at once"),
+                "different": b.how("Some are different", "They do not"),
+                "end": "Only look, then finish",
+            },
             meanwhile=show,
         )  # fmt: skip
         now = arms.read()
@@ -230,8 +232,14 @@ def joints(b: Bench, talk: Talk) -> Verdict:
     """Each joint is turned by hand. It must be the one that the program sees turning."""
     which = tuple(b.params.get("arms") or ("ur3", "fr5"))
     how = {
-        "ur3": "Hold the freedrive button on the back of its pendant, or use its Move screen.",
-        "fr5": "Use the pendant of the FR5 at low speed, or its drag button.",
+        "ur3": b.how(
+            "Hold the freedrive button on the back of its pendant, or use its Move screen.",
+            "This is practice: use its blue slider at the bottom, or the buttons beside it.",
+        ),
+        "fr5": b.how(
+            "Use the pendant of the FR5 at low speed, or its drag button.",
+            "This is practice: use its orange slider at the bottom, or the buttons beside it.",
+        ),
     }
     with Arms(b.config, which) as arms:
         for arm in which:
@@ -240,9 +248,38 @@ def joints(b: Bench, talk: Talk) -> Verdict:
     return talk.verdict()
 
 
+def _stands_still(talk: Talk, arms: Arms, arm: str) -> str | None:
+    """Waits for it. "skip" if the person does not want to."""
+    since, q = time.monotonic(), arms.q_deg(arm)
+    began = since
+    asked = False
+
+    def still() -> bool | None:
+        nonlocal since, q, asked
+        now = arms.q_deg(arm)
+        talk.live(**arms.live())
+        if np.abs(now - q).max() > STILL_DEG:
+            since, q = time.monotonic(), now
+        if not asked and time.monotonic() - began > 2 * STILL_S:
+            asked = True
+            talk.now(
+                f"Good. Now let the {NAMES[arm]} stand still",
+                "The next joint comes when nothing turns any more.",
+                {"skip": "Skip the next joint"},
+            )
+        return True if time.monotonic() - since > STILL_S else None
+
+    talk.pressed()
+    answer = talk.wait(still)
+    return answer if isinstance(answer, str) else None
+
+
 def _one_joint(talk: Talk, arms: Arms, arm: str, j: int, how: str) -> None:
     label = f"{NAMES[arm]} J{j + 1}"
     while True:
+        # The joint before may still be turning. It would then count as the wrong one.
+        if _stands_still(talk, arms, arm) == "skip":
+            return talk.result(label, "skip", "not tested")
         start = arms.q_deg(arm)
         talk.pressed()
         talk.now(
@@ -268,113 +305,12 @@ def _one_joint(talk: Talk, arms: Arms, arm: str, j: int, how: str) -> None:
             f"The program sees joint {int(seen) + 1} turning, not joint {j + 1}",  # type: ignore[arg-type]
             "Which one did you turn?",
             {"again": "I turned another one. Try again", "sure": f"I really turned joint {j + 1}"},
+            meanwhile=lambda: talk.live(**arms.live()),
         )
         if answer == "sure":
             return talk.result(
                 label, "fail", f"the program saw J{int(seen) + 1} turning. Do not go on"  # type: ignore[arg-type]
             )  # fmt: skip
-
-
-# --- calibration ---------------------------------------------------------------------------------
-
-
-def calibration(b: Bench, talk: Talk) -> Verdict:
-    """Two poses give sign and offset of every joint. A third one checks them."""
-    how = (
-        "UR3: hold the freedrive button on the back of its pendant. FR5: use its drag button or "
-        "its pendant at low speed. Same pose means: it looks the same from behind each base."
-    )
-    with Arms(b.config) as arms:
-        assert arms.leader and arms.follower
-        poses: list[tuple[Array, Array]] = []
-
-        def show() -> None:
-            now = arms.live()
-            if poses and "ur3" in now and "fr5" in now:
-                now["moved"] = {"ur3": now["ur3"] - poses[-1][0], "fr5": now["fr5"] - poses[-1][1]}
-            talk.live(**now, asked_deg=ASKED_MOVE_DEG)
-
-        def take(title: str, text: str) -> tuple[Array, Array]:
-            while True:
-                talk.choose(title, text, {"still": "Both arms are still"}, meanwhile=show)
-                try:
-                    return read_still(arms.leader, arms.follower, b.config)  # type: ignore[arg-type]
-                except CalibrationError as e:
-                    talk.say(str(e))
-
-        while True:
-            poses.clear()
-            poses.append(take("Pose 1: bring both arms into the same pose", how))
-            poses.append(
-                take(
-                    f"Pose 2: turn every joint by about {ASKED_MOVE_DEG:g} degrees",
-                    "The same way on both arms. The bars show how far each joint has turned. Every "
-                    "bar should reach its mark.",
-                )
-            )
-            ur3, fr5 = (np.array(rows) for rows in zip(*poses, strict=True))
-            try:
-                found = compare(ur3, fr5, bool(b.params.get("exact")))
-            except CalibrationError as e:
-                talk.choose("This does not fit yet", str(e), {"again": "Start again"})
-                continue
-            table = vars(found)
-            talk.live(**arms.live(), calibration=table)
-            answer = talk.choose(
-                "Do these values look right?",
-                "Sign +1 and offset 0 are normal for most joints. Look twice at any other value.",
-                {
-                    "save": "Yes. Check them with a third pose",
-                    "again": "Start again",
-                    "drop": "Stop, and save nothing",
-                },
-            )
-            if answer == "drop":
-                talk.result("Calibration", "skip", "not saved")
-                return talk.verdict(calibration=table)
-            if answer == "save" and (odd := unusual(found)):
-                sure = talk.choose(
-                    "Look at these joints once more", f"{odd} Turn each of them on both arms, and "
-                    "watch from behind each base.",
-                    {"sure": "I have checked them. Go on", "again": "Start again"},
-                )  # fmt: skip
-                answer = "save" if sure == "sure" else "again"
-            if answer == "save":
-                break
-
-        # Not saved yet: a wrong one would replace the one that worked until now.
-        mapping = JointMapping(np.array(found.sign, float), np.array(found.offset_deg, float))
-        text = (
-            "Bring both arms into the same pose once more. Every joint must be at least "
-            f"{MIN_MOVE_DEG:g} degrees away from where it was in both poses before. Only then a "
-            "wrong sign shows."
-        )
-        while True:
-            ur3_deg, fr5_deg = take("Pose 3: check it with a new pose", text)
-            near = np.min(
-                [np.minimum(abs(ur3_deg - a), abs(fr5_deg - b)) for a, b in poses], axis=0
-            )
-            if not (same := np.flatnonzero(near < MIN_MOVE_DEG)).size:
-                break
-            text = (
-                f"{', '.join(f'J{i + 1}' for i in same)} still stand almost as in pose 1 or 2. "
-                f"Turn them by at least {MIN_MOVE_DEG:g} degrees more, on both arms."
-            )
-        error = mapping.to_follower_deg(np.radians(ur3_deg)) - fr5_deg
-        for i, deg in enumerate(error):
-            status: Status = "ok" if abs(deg) <= EYE_DEG else "warn"
-            text = f"{deg:+.1f} deg apart"
-            if abs(deg) > WRONG_DEG:
-                status, text = "fail", f"{text}. Its sign or offset is wrong. Calibrate again"
-            talk.result(f"J{i + 1}", status, text)
-    if (abs(error) > WRONG_DEG).any():
-        talk.result("Calibration", "fail", "not saved. The one from before is still in its file")
-    else:
-        b.calibration.parent.mkdir(parents=True, exist_ok=True)
-        save(found, b.calibration)
-        far = float(found.leftover_deg.max())
-        talk.result("Calibration", "ok", f"saved. The first two poses agreed within {far:.1f} deg")
-    return talk.verdict(calibration=table, error_deg=error)
 
 
 # --- cameras -------------------------------------------------------------------------------------
@@ -409,7 +345,7 @@ def cameras(b: Bench, talk: Talk) -> Verdict:
             return now
 
         for name in config.cameras:
-            _which_camera(talk, show, name)
+            _which_camera(b, talk, show, name)
         talk.choose(
             "Look at every picture",
             "Is it sharp and bright? Can you see the gripper, the objects and the whole table? "
@@ -448,12 +384,13 @@ def cameras(b: Bench, talk: Talk) -> Verdict:
     return talk.verdict()
 
 
-def _which_camera(talk: Talk, show: Any, name: str) -> None:
+def _which_camera(b: Bench, talk: Talk, show: Any, name: str) -> None:
     first = {n: quality(f.image)["bright"] for n, f in show().items()}
     talk.pressed()
     talk.now(
         f"Cover the {name} camera with your hand",
-        "This shows whether two cameras are swapped. That is easy to miss and ruins a model.",
+        b.how("", "In practice, choose it in the list at the bottom right. ")
+        + "This shows whether two cameras are swapped. That is easy to miss and ruins a model.",
         {"skip": "Skip"},
     )
 

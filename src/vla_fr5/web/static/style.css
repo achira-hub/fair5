@@ -60,7 +60,7 @@ button.link { border: 0; background: none; padding: .2rem 0; text-decoration: un
 kbd { font: inherit; font-size: .78em; opacity: .75; border: 1px solid currentColor; border-radius: .25rem; padding: 0 .35em; margin-left: .4em; }
 
 /* the path of tests */
-#path { grid-area: path; padding: 1.1rem .6rem 3rem 1.1rem; position: sticky; top: 4rem; align-self: start; max-height: calc(100vh - 4rem); overflow-y: auto; }
+#path { grid-area: path; padding: 1.1rem .6rem 3rem 1.1rem; position: sticky; top: 4rem; align-self: start; max-height: calc(100vh - 4rem - var(--panel, 0px)); overflow-y: auto; }
 #path h2 { font-size: .92rem; color: var(--quiet); margin: 1.1rem 0 .2rem 2rem; }
 #path h2:first-child { margin-top: 0; }
 #path a {
@@ -92,7 +92,14 @@ textarea { width: 100%; min-height: 7rem; resize: vertical; }
 
 /* a running test: what to do now is the largest thing on the page */
 .run { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); gap: 1.4rem; align-items: start; }
-.column { display: grid; gap: 1.4rem; }
+.column { display: grid; gap: 1.4rem; align-content: start; }
+.asks .run { grid-template-columns: minmax(0, 52rem); } /* a checklist needs its lines, and there is nothing to see yet */
+.steps { list-style: none; padding: 0; display: flex; flex-wrap: wrap; gap: .3rem .7rem; font-size: .84rem; color: var(--quiet); }
+.steps li { display: flex; align-items: center; gap: .3rem; }
+.steps .mark { width: 1.05rem; height: 1.05rem; }
+.steps span { padding: .05rem .42rem; border-radius: .3rem; background: var(--inset); }
+.steps .done { color: var(--ok); }
+.steps .here { background: var(--ink); color: var(--sheet); font-weight: 600; }
 .tight .results li { grid-template-columns: 1.25rem minmax(5rem, 9rem) 1fr; font-size: .95rem; }
 .now { display: grid; gap: 1.1rem; }
 .now h2 { font-size: clamp(1.7rem, 2.6vw, 2.5rem); line-height: 1.14; letter-spacing: -.02em; text-wrap: balance; }
@@ -104,7 +111,10 @@ textarea { width: 100%; min-height: 7rem; resize: vertical; }
 .status b { font-weight: 600; }
 .status .on { color: var(--fr5); }
 .stage { position: relative; background: var(--sheet); border-radius: .75rem; overflow: hidden; }
-.stage canvas { display: block; width: 100%; height: min(46vh, 26rem); touch-action: none; cursor: grab; }
+.stage canvas { display: block; width: 100%; height: clamp(14rem, calc(100vh - var(--panel, 0px) - 8.5rem), 34rem); touch-action: none; cursor: grab; }
+.column:has(.under table) { gap: .8rem; }
+.column:has(.under table) .stage canvas { height: clamp(12rem, calc(100vh - var(--panel, 0px) - 19.6rem), 30rem); }
+.column:has(.view) .stage canvas { height: clamp(12rem, calc(100vh - var(--panel, 0px) - 22rem), 26rem); }
 .stage .legend { position: absolute; left: 1rem; bottom: .6rem; font-size: .85rem; color: var(--quiet); display: flex; gap: 1.1rem; pointer-events: none; }
 .key { display: inline-flex; gap: .4rem; align-items: center; }
 .key::before { content: ""; width: 1.1rem; height: .3rem; border-radius: .2rem; background: var(--c); opacity: var(--o, 1); }
@@ -117,11 +127,11 @@ th { text-align: left; font-weight: 600; color: var(--quiet); font-size: .85rem;
 th, td { padding: .32rem .75rem .32rem 0; border-bottom: 1px solid var(--line); vertical-align: top; }
 td.n, th.n { text-align: right; }
 tr:last-child td { border-bottom: 0; }
-.joints td, .joints th { padding: .22rem .75rem .22rem 0; }
-.meter { position: relative; height: .7rem; min-width: 7rem; background: var(--inset); border-radius: .35rem; margin-top: .35rem; }
+.joints { font-size: .9rem; line-height: 1.35; }
+.joints td, .joints th { padding: .12rem .75rem .12rem 0; }
+.joints .here td { font-weight: 600; background: var(--sheet); }
+.meter { position: relative; height: .7rem; min-width: 5rem; background: var(--inset); border-radius: .35rem; margin-top: .35rem; }
 .meter i { position: absolute; top: 0; bottom: 0; width: .3rem; margin-left: -.15rem; border-radius: .15rem; background: var(--c); }
-.meter i.fill { left: 0; margin: 0; border-radius: .35rem; }
-.meter i.goal { width: 2px; background: var(--ink); top: -.2rem; bottom: -.2rem; }
 .near { color: var(--ok); }
 .far { color: var(--warn); font-weight: 600; }
 
@@ -173,16 +183,18 @@ pre { margin: .5rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: .
 
 /* practice */
 #practice { grid-area: practice; position: sticky; bottom: 0; z-index: 4; background: var(--sheet); border-top: .3rem solid var(--third); padding: .7rem 1.25rem .8rem; display: grid; gap: .6rem; }
-#practice .arms { display: grid; grid-template-columns: 1fr 1fr auto; gap: .3rem 2.2rem; align-items: start; }
-#practice .sliders { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .1rem 1.3rem; margin-top: .5rem; }
-#practice .sliders label { grid-template-columns: 1.6rem 1fr 2.7rem; align-items: center; gap: .4rem; font-size: .85rem; }
+#practice .arms { display: grid; grid-template-columns: 5fr 4fr 12.2rem; gap: .3rem 1.7rem; align-items: start; }
+#practice .sliders { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(3, auto); grid-auto-flow: column; gap: .15rem 1.2rem; margin-top: .45rem; }
+#practice .slider { display: grid; grid-template-columns: 1.2rem 1.5rem minmax(0, 1fr) 1.5rem 2.4rem; align-items: center; gap: .3rem; font-size: .85rem; }
+#practice .slider button { padding: 0; line-height: 1.35rem; touch-action: none; user-select: none; }
+#practice .slider output { text-align: right; }
 #practice input[type=range] { width: 100%; padding: 0; }
 #practice .ur3 input { accent-color: var(--ur3); }
 #practice .fr5 input { accent-color: var(--fr5); }
 #practice .pedal { font-size: 1.05rem; padding: .5rem 1rem; font-weight: 600; border-width: 2px; touch-action: none; user-select: none; }
-#practice button { padding: .25rem .65rem; font-size: .85rem; }
-#practice .row { gap: .45rem; }
-#practice select { padding: .25rem .5rem; font-size: .85rem; }
+#practice button { padding: .25rem .5rem; font-size: .83rem; white-space: nowrap; }
+#practice .row { gap: .35rem; }
+#practice select { padding: .25rem .3rem; font-size: .83rem; flex: 1; min-width: 0; width: 6rem; }
 #practice button[aria-pressed=true] { background: var(--inset); border-color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink); }
 #practice .side { display: grid; gap: .45rem; justify-items: stretch; }
 

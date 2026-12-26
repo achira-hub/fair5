@@ -76,7 +76,7 @@ The page always names the next one. Each test says what it needs, and ends with 
 | This computer | Wait 20 seconds | A computer that is too slow to steer the FR5 |
 | Robot state | Compare the numbers with both pendants | Swapped or wrong angles |
 | Joint by joint | Turn each joint by hand | Joints in the wrong order |
-| Calibration | Bring both arms into the same pose, three times. In each pose, every joint must be at least 15 degrees away from both others | The sign and offset of every joint. The third pose checks the first two |
+| Calibration | Bring both arms into the same pose, three times, as the pictures show. [See below](#the-calibration-step-by-step) | The sign and offset of every joint. The third pose checks the first two |
 | Cameras | Cover one camera after the other | Swapped cameras, and later a camera that was moved |
 | Stops and cables | Press both emergency stops, and pull out each cable. Pull out the pedal's cable **while you press the pedal**: only that shows the dangerous case | A stop or a lost cable that the program does not notice |
 | Rehearsal without motion | Hold the UR3 and steer as you will later. Move all six joints | Everything that goes wrong only while moving. The FR5 gets no command. A faint arm shows where it would be |
@@ -89,6 +89,20 @@ The page always names the next one. Each test says what it needs, and ends with 
 - **"Not complete"** means that a part was left out. The result names it.
 - **Something failed?** The result says what to look at. Correct it and press **Do it again**.
 - **A small clock beside a test** means that a setting has changed since then, so the test must be done again.
+
+### The calibration, step by step
+
+![The page shows the UR3, the pose it should take, and an arrow at the next joint](calibration.png)
+
+There are three poses, and each has three stages. The program only reads, so nothing moves by itself.
+
+1. **UR3.** The pale arm shows how it should stand. A ring marks the next joint, and the arrow shows which way to turn it and how far. Hold the freedrive button and move the arm. The page goes on by itself when the arm is close enough and stands still.
+2. **FR5.** The same, with its pendant at low speed or its drag button. Look at the arm while it moves, not at the page.
+3. **Compare.** Let go of both arms, stand behind each base, and compare the **real arms**. If they look different, press **No, they look different** and turn the FR5 until they look the same. Trust your eyes, not the picture: a joint may turn the other way than the picture expects, and that is what this test has to find out.
+
+- **In pose 3, the FR5 has no arrow and no numbers.** This pose checks the other two. With help from the page, it would always fit, even if the calibration were wrong.
+- **Is something in the way?** Choose another pose and press the button. The arms only have to look the same. Every joint must be at least 15 degrees away from the poses before, and the page tells you if one is not.
+- **Look at the room first.** The page does not know your table, cables or tool. The poses keep both arms away from an empty table, and no more than that.
 
 For most joints, sign +1 and offset 0 are expected in the calibration. For any other result, the program asks you to look at that joint again. It saves only after the third pose has confirmed the first two. If that fails, the calibration from before stays.
 

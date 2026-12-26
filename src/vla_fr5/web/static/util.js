@@ -105,3 +105,20 @@ export function holdButton(props, label, name) {
   el.hold = set;
   return el;
 }
+
+// A button that does something once for a click, and again and again while it is held.
+export function stepButton(props, label, act) {
+  let timer = null;
+  const end = () => { clearInterval(timer); timer = null; };
+  const el = h("button", { type: "button", ...props }, label);
+  el.addEventListener("pointerdown", (e) => {
+    if (e.button) return;
+    act();
+    const began = Date.now();
+    end(); timer = setInterval(() => { if (Date.now() - began > 400) act(); }, 90);
+  });
+  for (const name of ["pointerup", "pointerleave", "pointercancel"]) el.addEventListener(name, end);
+  el.addEventListener("click", (e) => { if (!e.detail) act(); }); // from the keyboard
+  addEventListener("blur", end);
+  return el;
+}

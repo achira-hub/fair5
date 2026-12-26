@@ -20,7 +20,8 @@ class Person(Talk):
     def __init__(self, panel, rules, longest_s=60) -> None:
         super().__init__()
         self.panel, self.rules = panel, rules
-        self.titles, self.said, self.seen, self.shown = [], [], {}, []
+        self.titles, self.texts, self.said, self.seen, self.shown = [], [], [], {}, []
+        self.real = False
         self.checks, self.buttons = (), {}
         self._keys, self._end = [], time.monotonic() + longest_s
         self._stop = False
@@ -30,6 +31,10 @@ class Person(Talk):
 
     def now(self, title, text="", buttons=None, checks=()):
         self.titles.append(title)
+        self.texts.append(text)
+        # Nobody has a pendant in practice. Say what to do on the page, or that it is not for now.
+        if not self.real and re.search("pendant|freedrive|drag button", f"{title} {text}"):
+            assert "real robots" in text, (title, text)
         self.checks, self.buttons = checks, buttons or {}
         for pattern, action in self.rules:
             if re.search(pattern, title):

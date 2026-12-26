@@ -183,7 +183,8 @@ def follow(b: Bench, talk: Talk) -> Verdict:
         talk.now(
             "Hold the pedal and move the UR3 slowly",
             "Watch the FR5: it must turn the same way. Release the pedal at the first surprise. "
-            "Then try it again: release the pedal while the arm turns.",
+            "Then try it again: release the pedal while the arm turns."
+            + b.how("", ' In practice, "Move by itself" at the bottom moves the UR3 for you.'),
             {"end": "Finish"},
         )
 
@@ -260,7 +261,9 @@ def every_stop(b: Bench, talk: Talk) -> Verdict:
         while not (done := _stop_once(b, talk, config, name, do, text, wanted)):
             pass
         if clear and done != "skip":
-            _wait_until_both_run(b, talk, clear)
+            button, arm = ("Pull cable", name[:3]) if "cable" in name else ("Emergency stop", "FR5")
+            again = f'Press "{button}" beside {arm} at the bottom again'
+            _wait_until_both_run(b, talk, b.how(clear, again))
         if talk.results[-1]["status"] == "fail":
             break
     good = all(r["status"] == "ok" for r in talk.results) and len(talk.results) == len(WAYS)
@@ -274,7 +277,8 @@ def _stop_once(
     """ "" if it has to be repeated, because something else stopped it."""
     talk.choose(
         f"Next: {name[0].lower() + name[1:] if name[:3] not in ('UR3', 'FR5') else name}",
-        "Line up joint 6 of both arms. The UR3 becomes loose when you go on.",
+        "Line up joint 6 of both arms. The UR3 becomes loose when you go on."
+        + b.how("", ' In practice, press "Same pose as FR5" at the bottom.'),
         {"go": "I hold the UR3. Go on"},
     )
     b.still_allowed()
@@ -307,13 +311,17 @@ def _stop_once(
 
     skip = {"skip": "Skip this one"}
     with TeleopSession(config, enable_motion=True) as session:
-        talk.now("Hold the pedal and turn joint 6 of the UR3 slowly", "Keep turning it.", skip)
+        tip = b.how("", ' In practice, "Keep it held" and "Move by itself" leave a hand free.')
+        talk.now(
+            "Hold the pedal and turn joint 6 of the UR3 slowly", f"Keep turning it.{tip}", skip
+        )
         if talk.wait(lambda: turning(session), every_s=0.004) == "skip":
             talk.result(name, "skip", "not tested")
             return "skip"
         if do:
             talk.now(
-                f"{do}, while joint 6 turns", text,
+                f"{do}, while joint 6 turns",
+                text + b.how("", " In practice, the buttons for this are at the bottom."),
                 {"nothing": "I did it, and the FR5 went on", **skip},
             )  # fmt: skip
             answer = talk.wait(lambda: ended(session), every_s=0.004)
@@ -434,7 +442,8 @@ def one_joint(b: Bench, talk: Talk) -> Verdict:
     talk.live(**{"fr5": result.measured_deg[-1]} if len(result.measured_deg) else {})
     answer = talk.choose(
         f"Was it joint {joint}, and which way did it turn?",
-        f"Its pendant should have shown {angle:+g} degrees first.",
+        b.how("Its pendant should have shown", "It should have turned by")
+        + f" {angle:+g} degrees first.",
         {"yes": f"Yes, joint {joint} by {angle:+g} first", "no": "No"},
     )
     text = "the right joint in the right direction" if answer == "yes" else "wrong. Do not go on"
