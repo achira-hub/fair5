@@ -25,9 +25,21 @@ class _Handler(SimpleXMLRPCRequestHandler):
     protocol_version = "HTTP/1.1"  # keeps the connection open, as the FR5 does
     rpc_paths = ()
 
+    def send_response(self, *args) -> None:
+        robot = self.server.instance
+        if robot.calls[-1] in robot.lose_the_answer_to:
+            robot.lose_the_answer_to.remove(robot.calls[-1])
+            self.close_connection = True
+            self.connection.shutdown(socket.SHUT_RDWR)
+            raise ConnectionAbortedError("the answer was lost")
+        super().send_response(*args)
+
 
 class _Server(ThreadingMixIn, SimpleXMLRPCServer):
     daemon_threads = True
+
+    def handle_error(self, *_) -> None:
+        """Lost answers are lost on purpose."""
 
 
 class FakeFr5:
@@ -44,6 +56,8 @@ class FakeFr5:
         """Send the same packet again and again, as a controller that hangs might do."""
         self.answers: dict[str, object] = {}
         """Other answers than "everything is fine", by the name of the call."""
+        self.lose_the_answer_to: list[str] = []
+        """Names of calls that are carried out, but whose connection then breaks, once each."""
         self.calls: list[str] = []
         self._count, self._last = 0, b""
         self._rpc = _Server(("127.0.0.1", 0), _Handler, logRequests=False, allow_none=True)

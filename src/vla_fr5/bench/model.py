@@ -9,6 +9,7 @@ import numpy as np
 from .. import drivers
 from ..check_model import run_check_model
 from ..config import ConfigError
+from ..controller import State
 from ..episodes import GRIPPER, Episode
 from ..interfaces import Array, Frame
 from ..practice import with_screen_pedal
@@ -65,11 +66,14 @@ def answers(b: Bench, talk: Talk) -> Verdict:
     def known(identity: str) -> None:
         seen_model[0] = identity
 
-    good = run_check_model(b.config, folder, only, show=show, seen=seen, known=known)
+    slower = int(b.params.get("slower", 1))
+    good = run_check_model(b.config, folder, only, show=show, seen=seen, known=known, slower=slower)
     last = lines[-1].strip().splitlines()
     talk.result("Answers", "ok" if "NOT USABLE" not in lines[-1] else "fail", last[0])
     talk.result("Delay", "ok" if "TOO SLOW" not in lines[-1] else "fail", last[1])
-    return talk.verdict("" if good else last[-1], curves=curves, model=seen_model[0])
+    if slower > 1:
+        talk.result("Counts for", "ok", f"trials that are {slower} times slower, or even slower")
+    return talk.verdict("" if good else last[-1], curves=curves, model=seen_model[0], slower=slower)
 
 
 BUTTONS: dict[Stage, dict[str, str]] = {
@@ -117,7 +121,10 @@ def run(b: Bench, talk: Talk) -> Verdict:
         start = starts.get(t.task)
         waiting = t.stage in (Stage.READY, Stage.WAITING)
         near = start.compare(s["actual_deg"]) if start and waiting else ""
-        state = [t.stage, t.number, t.task, near == "start pose OK"]
+        braking = State(int(s["state"])) in (State.FOLLOWING, State.STOPPING)
+        ended = t.stage in (Stage.READY, Stage.REVIEW)
+        state = [t.stage, t.number, t.task, near == "start pose OK", bool(t.hindrance),
+                 ended and braking]  # fmt: skip
         if state != shown and t.stage is not Stage.FINISHED:
             shown = state
             hand = b.how("with its pendant", "with the orange sliders")
@@ -126,7 +133,12 @@ def run(b: Bench, talk: Talk) -> Verdict:
                 bring = "The start pose is right. Place the objects."
             title, text = {
                 Stage.READY: (f"Trial {t.number}: {t.task}", bring),
-                Stage.WAITING: ("Hold the pedal. The model starts with it", "Release it to stop."),
+                Stage.WAITING: (
+                    "Hold the pedal. The model starts with it",
+                    f"Not yet: {t.hindrance} Release the pedal, and try again."
+                    if t.hindrance
+                    else "Release it to stop. If you hold it already, release it first.",
+                ),
                 Stage.RUNNING: (
                     "The model runs",
                     "The FR5 stands still. The faint arm shows where the model wants to go."
@@ -135,7 +147,13 @@ def run(b: Bench, talk: Talk) -> Verdict:
                 ),
                 Stage.REVIEW: ("Did it do the task?", t.task),
             }[t.stage]
-            talk.now(title, text, BUTTONS[t.stage])
+            buttons = BUTTONS[t.stage]
+            if t.stage is Stage.REVIEW and t.cannot_count:
+                title, text = "This trial does not count", t.cannot_count
+                buttons = {DISCARD: "Go on"}
+            if ended and braking and not dry:
+                text = f"THE FR5 IS STILL BRAKING. {text}"
+            talk.now(title, text, buttons)
         live = session_live(config, s, gripper, "model")
         if start and waiting:
             live["target"] = start.middle_deg
@@ -156,7 +174,7 @@ def run(b: Bench, talk: Talk) -> Verdict:
         if not dry and b.panel is None:
             from ..gate import check
 
-            check("trials", b.config, b.history, identity)
+            check("trials", b.config, b.history, identity, slower=slower)
 
     code = run_model(
         config, results, not dry, slower, talk.stopped, talk.pressed, lambda text: None, ask,

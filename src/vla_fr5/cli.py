@@ -58,7 +58,9 @@ def main(argv: list[str] | None = None) -> int:
         "calibrate", parents=[common], help="find sign and offset from two poses. Nothing moves"
     )
     calibrate.add_argument(
-        "--exact", action="store_true", help="do not round offsets to a multiple of 90 degrees"
+        "--exact",
+        action="store_true",
+        help="the two bases look in different directions: do not round the offset of joint 1",
     )
     teleop = commands.add_parser("teleop", parents=[common], help="follow without recording")
     teleop.add_argument(
@@ -140,6 +142,9 @@ def main(argv: list[str] | None = None) -> int:
     check_model.add_argument(
         "--episodes", type=int, nargs="+", default=[], metavar="N", help="only these episodes"
     )
+    check_model.add_argument(
+        "--slower", type=int, default=1, metavar="N", help="as in the trials later (see run)"
+    )
     commands.add_parser(
         "status", parents=[common], help="what is set up, and what comes next. Touches no device"
     )
@@ -187,10 +192,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "run":
             return start_run(config, args)
         if args.command == "check-model":
+            if not 1 <= args.slower <= 10:
+                raise ConfigError("--slower must be from 1 to 10")
             need_lerobot()
             from .check_model import run_check_model
 
-            return 0 if run_check_model(config, args.folder, args.episodes) else 1
+            return (
+                0 if run_check_model(config, args.folder, args.episodes, slower=args.slower) else 1
+            )
         if args.command == "replay":
             return start_replay(config, args)
         return run_teleop(config, args.enable_motion, args.duration)
@@ -226,10 +235,15 @@ class StopRequest:
         return self._requested
 
 
-def open_gate(name: str, config: Config, motion: bool, model: str | None = None) -> None:
-    """Everything that must be true before a real FR5 may move. See gate.py."""
+def open_gate(
+    name: str, config: Config, motion: bool, model: str | None = None, slower: int = 1
+) -> None:
+    """Everything that must be true before a real FR5 may move, or a real UR3 becomes loose. See
+    gate.py."""
     if motion:
-        gate.check(name, config, History(HISTORY), model)
+        gate.check(name, config, History(HISTORY), model, slower=slower)
+    elif name == "follow" and not drivers.is_mock(config.leader.freedrive_driver):
+        gate.check_loose(config, History(HISTORY))
 
 
 def ask_first(word: str, config: Config, motion: bool) -> None:
@@ -287,7 +301,7 @@ def start_run(config: Config, args: argparse.Namespace) -> int:
         args.slower,
         StopRequest().__bool__,
         recording=args.recording,
-        approve=lambda model: open_gate("trials", config, args.enable_motion, model),
+        approve=lambda model: open_gate("trials", config, args.enable_motion, model, args.slower),
     )
 
 

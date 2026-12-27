@@ -21,9 +21,10 @@ from vla_fr5.bench import tests as bench_tests
 from vla_fr5.bench.setup import Bench
 from vla_fr5.bench.talk import Verdict
 from vla_fr5.config import ConfigError, load_config
+from vla_fr5.interfaces import Frame
 from vla_fr5.web import server as web
 from vla_fr5.web import settings
-from vla_fr5.web.jobs import Job
+from vla_fr5.web.jobs import SETTLE_S, Job
 
 NOBODY = "leader:\n  ip: 192.0.2.10\nfollower:\n  ip: 192.0.2.11\n"
 
@@ -35,7 +36,7 @@ class Browser:
         self.page, self.server = page, web.Server(page, 0)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.port = self.server.server_address[1]
-        self.cookie = f"vla_fr5_{self.port}={self.server.key}"
+        self.cookie, self.key = f"vla_fr5_{self.port}={self.server.key}", self.server.press_key
         self.events, self.tab = None, "first"
 
     def another_tab(self):
@@ -46,6 +47,7 @@ class Browser:
     def ask(self, method, path, body=None, **headers):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
         sent = {"Cookie": self.cookie, "Content-Type": "application/json", "X-Tab": self.tab}
+        sent["X-Key"] = self.key
         sent |= headers
         c.request(method, path, None if body is None else json.dumps(body), sent)
         answer = c.getresponse()
@@ -89,7 +91,9 @@ class Browser:
             asked = [e for e in list(self.page.job.events) if e["type"] == "now"]
             return asked[-1] if asked and asked[-1]["title"].startswith(start) else None
 
-        return until(look)
+        found = until(look)
+        time.sleep(SETTLE_S + 0.05)  # as long as a person needs at least to read it
+        return found
 
 
 def until(look, longest_s=30):
@@ -165,6 +169,7 @@ def raw(browser, text: str) -> str:
 def test_a_request_with_a_wrong_length_is_refused_at_once(browser, length):
     text = (
         f"POST /api/alive HTTP/1.1\nHost: 127.0.0.1:{browser.port}\nCookie: {browser.cookie}\n"
+        f"X-Key: {browser.key}\n"
         f"Content-Type: application/json\n{length}\n\n{{}}"
     )
     assert " 403 " in raw(browser, text)
@@ -175,6 +180,37 @@ def test_the_key_opens_nothing_under_another_name(browser):
     for key in (browser.server.key, browser.server._once):
         assert " 403 " in raw(browser, f"GET /?key={key} HTTP/1.1\nHost: evil.example\n\n")
     assert browser.server._used is None
+
+
+def test_a_button_needs_a_key_that_no_other_port_can_read(browser):
+    """The browser gives the cookie to every program on 127.0.0.1 that this person looks at."""
+    opened = browser.get(f"/?key={browser.server.key}", Cookie="")
+    assert opened.headers["Location"] == f"/#key={browser.server.press_key}"
+    assert browser.server.press_key not in opened.headers["Set-Cookie"]
+    for wrong in ("", "wrong", browser.server.key):
+        assert browser.post("/api/start", {"test": "computer"}, **{"X-Key": wrong})[0] == 403
+        assert browser.post("/api/alive", **{"X-Key": wrong})[0] == 403
+        assert browser.post("/api/stop", **{"X-Key": wrong})[0] == 200  # always
+    assert browser.page.job is None
+
+
+def test_strangers_cannot_fill_the_page_up(browser, monkeypatch):
+    monkeypatch.setattr(web, "STRANGERS", 8)
+    door = ("127.0.0.1", browser.port)
+    crowd = [socket.create_connection(door, 3) for _ in range(30)]
+    until(lambda: len(browser.server._strangers) <= 8)
+    assert browser.get("/api/state").status == 200
+    assert crowd[0].recv(9) == b""  # the oldest had to go
+    # One that says a letter now and then, and never comes to the point.
+    monkeypatch.setattr(web, "STRANGER_S", 1.0)
+    began = time.monotonic()
+    with pytest.raises(OSError):
+        while time.monotonic() - began < 8:
+            crowd[-1].sendall(b"G")
+            time.sleep(0.2)
+    assert time.monotonic() - began < 4
+    for s in crowd:
+        s.close()
 
 
 def test_a_stranger_who_says_nothing_is_sent_away(browser, monkeypatch):
@@ -223,6 +259,7 @@ def test_a_thief_at_the_same_moment_does_not_get_the_new_key(browser, monkeypatc
     thief = browser.get(f"/?key={once}", Cookie="").headers["Set-Cookie"]
     assert server.key != before and server.key not in thief
     monkeypatch.undo()
+    browser.key = server.press_key
 
     # The same with the stream of events: it was let in with a key that is no longer right.
     browser.cookie = f"vla_fr5_{port}={server.key}"
@@ -249,7 +286,7 @@ def test_a_request_that_is_held_back_cannot_act_later(browser, monkeypatch, then
     begin = (
         f"POST /api/alive HTTP/1.1\r\nHost: 127.0.0.1:{browser.port}\r\n"
         f"Cookie: {browser.cookie}\r\nContent-Type: application/json\r\n"
-        "Content-Length: 2\r\n\r\n"
+        f"X-Key: {browser.key}\r\nContent-Length: 2\r\n\r\n"
     )
     with socket.create_connection(("127.0.0.1", browser.port), 3) as thief:
         thief.sendall(begin.encode())
@@ -395,11 +432,23 @@ def test_a_calibration_counts_with_the_values_it_saved(browser, monkeypatch):
     page.calibration.write_text(text)
     verdict = {"status": "ok", "summary": "", "data": {}}
     job = SimpleNamespace(
-        name="calibration", tested=before, verdict=verdict, results=[], params={}
+        name="calibration", tested=before, verdict=verdict, results=[], params={}, run=""
     )  # fmt: skip
     page._keep(job)
     assert page.config().mapping != before.mapping
     assert not page.history.last(page.config())["calibration"]["old"]
+
+
+@pytest.mark.parametrize("slower", [1, 4])
+def test_the_speed_that_a_model_was_tested_for_is_written_down(browser, slower):
+    """Without it, a model that answers in time only when slow was let loose at full speed."""
+    page = browser.page
+    verdict = {"status": "ok", "summary": "", "data": {"model": "m", "slower": slower}}
+    page._keep(SimpleNamespace(
+        name="answers", tested=page.config(), verdict=verdict, results=[], params={}, run="",
+    ))  # fmt: skip
+    line = page.history.last(page.config(), "m")["answers"]
+    assert line["slower"] == slower and line["model"] == "m"
 
 
 def go(browser, title, **press):
@@ -500,6 +549,11 @@ def test_a_server_that_hangs_stops_the_test(tmp_path, monkeypatch, hangs):
         job.close()
 
 
+def results_of(page):
+    """Without the lines that say that a test was started."""
+    return [line for line in page.history.lines() if not line.get("open")]
+
+
 def test_no_result_is_lost_when_the_next_test_starts_at_once(browser):
     browser.open()
     page = browser.page
@@ -507,9 +561,9 @@ def test_no_result_is_lost_when_the_next_test_starts_at_once(browser):
         assert browser.post("/api/start", {"test": "one_joint", "params": {"angle": 3}})[0] == 200
         until(lambda: not page.job.running)
         browser.post("/api/start", {"test": "one_joint", "params": {"angle": 3}})
-        assert len(page.history.lines()) == 2 * i - 1
+        assert len(results_of(page)) == 2 * i - 1
         until(lambda: not page.job.running)
-        until(lambda n=2 * i: len(page.history.lines()) == n)
+        until(lambda n=2 * i: len(results_of(page)) == n)
 
 
 def test_a_wrong_number_takes_nothing_back(browser):
@@ -531,7 +585,7 @@ def test_a_wrong_number_takes_nothing_back(browser):
     go(browser, "The FR5 will copy")
     until(lambda: not page.job.running)
     assert page.job.verdict["status"] == "fail"
-    until(lambda: len(page.history.lines()) == 6)
+    until(lambda: len(results_of(page)) == 6)
     for name in ("one_joint", "stopping", "follow"):
         assert page.history.tested(name, config) == full
 
@@ -546,9 +600,11 @@ def test_a_robot_that_is_still_off_does_not_spoil_the_stops(browser):
     browser.post("/api/start", {"test": "stops", "params": {"what": "daily"}})
     until(lambda: not page.job.running)
     assert page.job.verdict["status"] == "fail"
-    until(lambda: len(page.history.lines()) == 2)
+    until(lambda: len(page.history.lines()) == 3)  # its start is a line too
     last = page.history.last(config)["stops"]
     assert last["status"] == "ok" and last["summary"] == "all six"
+    today = last["time"][:10]
+    assert page.history.passed_on(today, config) == {*bench_tests.DAILY}
 
 
 def test_a_dry_run_is_no_repetition(tmp_path, monkeypatch):
@@ -664,6 +720,162 @@ def test_exchanged_hardware(browser):
     assert "new gripper" in page.history.path.read_text()
 
 
+# --- a failure is never forgotten
+
+
+def passed_before(page, name="stops"):
+    lines = [{"name": n, "status": "ok", "text": ""} for n in bench_tests.DAILY]
+    page.history.add(name, page.config(), Verdict("ok", "good"), lines)
+
+
+def status_of(page, name="stops"):
+    """What the next start of the program finds."""
+    from vla_fr5.bench.history import History
+
+    history, config = History(page.history.path), page.config()
+    return history.last(config)[name]["status"], history.passed_on(
+        datetime.now().astimezone().date().isoformat(), config
+    )
+
+
+def start_the_stops(browser):
+    browser.open()
+    assert browser.post("/api/start", {"test": "stops", "params": {}})[0] == 200
+    browser.question("Press and release the pedal")
+
+
+def test_ending_the_page_at_once_does_not_lose_a_failure(browser, monkeypatch):
+    """The test was over, but the thread that hears its last word was not."""
+    listen, page = Job._listen, browser.page
+
+    def late(self):
+        time.sleep(4)
+        listen(self)
+
+    passed_before(page, "one_joint")
+    monkeypatch.setattr(Job, "_listen", late)
+    monkeypatch.setattr(web.shutil, "rmtree", lambda *_, **__: None)
+    browser.open()
+    browser.post("/api/start", {"test": "one_joint", "params": {"angle": 3}})  # it cannot do that
+    time.sleep(2)
+    page.close()
+    assert page.job.verdict["status"] == "fail"
+    assert "degrees" in results_of(page)[-1]["summary"]
+
+
+def test_a_result_that_never_arrives_counts_as_failed(browser):
+    """The power failed, or the program was killed. An older good result must not stand."""
+    page = browser.page
+    for name in ("stops", "one_joint"):
+        passed_before(page, name)
+    assert status_of(page)[0] == "ok" and set(bench_tests.DAILY) <= status_of(page)[1]
+    start_the_stops(browser)
+    status, today = status_of(page)
+    assert status == "fail" and not today & set(bench_tests.DAILY)
+    assert page.history.last(page.config())["stops"]["status"] == "ok"  # it is still going on
+    page.job.stop()
+    until(lambda: not page.job.running)
+    until(lambda: len(results_of(page)) == 3)
+    assert status_of(page)[0] == "ok"  # it was only stopped, and nothing had gone wrong
+
+
+def test_a_result_that_cannot_be_written_counts_as_failed(browser):
+    page = browser.page
+    passed_before(page)
+    start_the_stops(browser)
+    page.history.path.chmod(0o444)
+    page.job.stop()
+    until(lambda: page._trouble)
+    note = json.loads(browser.get("/api/state").data)["note"]
+    assert "Stops and cables" in note and "counts as failed" in note
+    assert page.history.last(page.config())["stops"]["status"] == status_of(page)[0] == "fail"
+    # And what cannot be kept is not even started.
+    status, said = browser.post("/api/start", {"test": "computer", "params": {}})
+    assert status == 400 and "was not started" in said["error"]
+    page.history.path.chmod(0o644)
+
+
+def test_the_test_itself_is_not_stopped_by_its_own_line(browser):
+    """Joints that were passed at a high speed stay so while the test runs again."""
+    from vla_fr5.bench.history import History
+
+    page, config = browser.page, browser.page.config()
+    full = {j: 10.0 for j in range(1, 7)}
+    page.history.add("one_joint", config, Verdict("ok", "", {"tested": full}), [], range(1, 7))
+    page.history.begin("one_joint", config, [6])
+    assert page.history.tested("one_joint", config) == full
+    assert 6 not in History(page.history.path).tested("one_joint", config)
+
+
+# --- presses
+
+
+class Pipe:
+    """The page, for `PipeTalk`."""
+
+    def __init__(self):
+        import multiprocessing as mp
+
+        from vla_fr5.web.jobs import PipeTalk
+
+        self.end, theirs = mp.Pipe()
+        self.talk = PipeTalk(theirs)
+
+    def press(self, question, key="go", checked=0):
+        self.end.send((question, key, checked))
+        time.sleep(0.05)
+        return self.talk.pressed()
+
+    def received(self):
+        found = []
+        while self.end.poll(0.3):
+            found.append(self.end.recv())
+        return found
+
+
+def test_the_second_half_of_a_double_click_answers_nothing():
+    """It hit the button that makes the UR3 loose, which had just taken the place of "Yes"."""
+    pipe = Pipe()
+    pipe.talk.now("Does it stand still?", "", {"yes": "Yes"})
+    assert pipe.press(1, "yes") is None
+    time.sleep(SETTLE_S)
+    assert pipe.press(1, "yes") == "yes"
+    pipe.talk.now("Next", "", {"go": "I hold the UR3. Go on"})
+    time.sleep(0.2)
+    assert pipe.press(2) is None
+    time.sleep(SETTLE_S)
+    pipe.talk.now("Next", "a newer text", {"go": "I hold the UR3. Go on"})  # still the same
+    assert pipe.press(3) == "go"
+
+
+def test_a_picture_that_is_none_does_not_silence_the_test():
+    """A driver of somebody's own gave it. The page has to hear of it, and the test ends."""
+    pipe = Pipe()
+    pipe.talk.pictures({"wrist": Frame(np.zeros((4, 4, 3)), 0.0, 1)})
+    until(pipe.talk.stopped, 5)
+    pipe.talk.finish(Verdict("skip", "Stopped"))
+    said = pipe.received()
+    assert any(m["type"] == "result" and m["status"] == "fail" for m in said)
+    assert said[-1]["type"] == "done"
+
+
+def test_a_test_that_hangs_for_ever_is_ended_and_the_next_can_start(browser, monkeypatch):
+    """The software of a device never came back, so Stop did nothing."""
+    from vla_fr5.web import jobs
+
+    monkeypatch.setattr(jobs, "HALT_AFTER_S", 0.3)
+    monkeypatch.setattr(jobs, "KILL_AFTER_S", 1.5)
+    browser.open()
+    page = browser.page
+    browser.post("/api/start", {"test": "computer", "params": {}})
+    until(lambda: page.job.live)
+    os.kill(page.job._process.pid, signal.SIGSTOP)
+    assert browser.post("/api/stop")[0] == 200
+    until(lambda: not page.job.running, 15)
+    assert "did not react" in page.job.verdict["summary"]
+    assert browser.post("/api/start", {"test": "computer", "params": {}})[0] == 200
+
+
 def test_a_test_ends_when_the_server_dies(tmp_path):
     from made_up_person import bench
 
@@ -729,6 +941,15 @@ def form(**changes):
     } | changes  # fmt: skip
 
 
+def test_only_an_address_that_somebody_chose_is_written_down(tmp_path):
+    """The page wrote down the usual one too. It has changed since, and nothing would answer."""
+    file = tmp_path / "local.yaml"
+    settings.write(form(model="tcp/192.0.2.20:7447"), file, None)
+    assert load_config(file).model.address == "tcp/192.0.2.20:7447"
+    settings.write(form(model="private"), file, None)
+    assert "address" not in file.read_text() and load_config(file).model.address == "private"
+
+
 def test_a_folder_without_the_sdk_is_not_accepted(tmp_path):
     """Python would run whatever lies there under the names of its own modules."""
     file = tmp_path / "local.yaml"
@@ -760,7 +981,7 @@ def test_settings_are_saved_and_the_old_ones_kept(tmp_path):
     assert not load_config(file).workspace.tool_known
     with pytest.raises(ConfigError, match="cannot be removed"):
         settings.write(
-            form(workspace={"tool_offset_mm": [0] * 3, "min_tool_height_mm": ""}), file, None
+            form(workspace={"tool_offset_mm": [0, 0, 180], "min_tool_height_mm": ""}), file, None
         )
 
 
@@ -884,6 +1105,20 @@ def test_a_tool_cannot_reach_into_the_arm(tmp_path):
     space = {"tool_offset_mm": [0, 0, -150], "min_tool_height_mm": 20}
     with pytest.raises(ConfigError, match="cannot be negative"):
         settings.write(form(workspace=space), file, None)
+
+
+@pytest.mark.parametrize(
+    ("tip", "text"),
+    [(["0", "0", ""], "all three"), (["", "", "180"], "all three"), (["0", "0", "0"], "be 0"),
+     (["0", "0", "0.18"], "MILLIMETRES"), (["30", "0", "0"], "be 0")],
+)  # fmt: skip
+def test_half_a_tool_is_not_saved(tmp_path, tip, text):
+    """An empty field became 0, and only the flange was then kept from the table."""
+    file = tmp_path / "local.yaml"
+    space = {"tool_offset_mm": tip, "min_tool_height_mm": 15}
+    with pytest.raises(ConfigError, match=text):
+        settings.write(form(workspace=space), file, None)
+    assert not file.exists()
 
 
 def test_a_section_that_is_there_twice_is_not_thrown_away(tmp_path):

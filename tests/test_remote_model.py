@@ -1,10 +1,12 @@
 """The model on another computer: LeRobot's real server and connection, with a made-up model."""
 
 import json
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -24,7 +26,7 @@ from vla_fr5.drivers import with_mocks
 from vla_fr5.episodes import Episode
 from vla_fr5.interfaces import DriverError
 from vla_fr5.recorder import NO, QUIT, START_STOP, YES
-from vla_fr5.remote_model import LeRobotModel
+from vla_fr5.remote_model import LeRobotModel, endpoint
 from vla_fr5.run_model import Guide
 from vla_fr5.trials import RESULTS
 
@@ -150,6 +152,44 @@ def test_compressed_pictures_arrive_too(servers):
     assert asked["pictures"]["observation.images.overhead"] == pytest.approx(200, abs=3)
 
 
+@pytest.fixture
+def home(monkeypatch):
+    """A short path, because the name of a socket may have only about 100 letters."""
+    folder = Path(tempfile.mkdtemp(prefix="vla-", dir="/tmp"))
+    monkeypatch.setenv("HOME", str(folder))
+    yield folder
+    shutil.rmtree(folder)
+
+
+def test_the_model_is_reached_through_a_file_of_ones_own(home):
+    """With a port, every other user of the robot computer could answer in place of the model."""
+    assert load_config().model.address == "private"
+    where = endpoint("private")
+    assert where == f"unixsock-stream/{home}/.vla-fr5/model"
+    assert (home / ".vla-fr5").stat().st_mode & 0o777 == 0o700
+    options = json.dumps({"cameras": {n: list(s) for n, s in CAMERAS.items()}})
+    server = subprocess.Popen(
+        [sys.executable, Path(__file__).parent / "scripted_server.py", where, options],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+    )  # fmt: skip
+    try:
+        assert server.stdout and server.stdout.readline() == "ready\n"
+        model = LeRobotModel("private", "mock", 30, CAMERAS)
+        model.connect()
+        assert model.horizon_s == pytest.approx(50 / 30)
+        model.close()
+    finally:
+        server.kill()
+        server.wait()
+
+
+def test_a_folder_that_others_can_enter_is_not_used(home):
+    (home / ".vla-fr5").mkdir()
+    (home / ".vla-fr5").chmod(0o755)
+    with pytest.raises(DriverError, match="chmod 700"):
+        LeRobotModel("private", "mock", 30, CAMERAS).connect()
+
+
 def test_without_a_server_it_says_what_to_check(monkeypatch):
     monkeypatch.setattr("vla_fr5.remote_model.CONNECT_TIMEOUT_S", 2.0)
     model = LeRobotModel("tcp/127.0.0.1:1", "mock", 30, CAMERAS)
@@ -228,7 +268,7 @@ def test_a_perfect_model_repeats_the_recorded_movement(servers, start, kind, opt
     asked = [line for line in heard(servers, kind) if "task" in line]
     assert len(asked) > 5 and asked[-1]["task"] == "move"
     assert asked[-1]["mode"] == ("rtc_guided" if options else "chunk")
-    assert trials[0]["options"] == options
+    assert trials[0]["settings"]["model"]["options"] == options
 
 
 def test_a_model_that_crashes_stops_the_fr5(start):
@@ -303,6 +343,8 @@ def test_the_verdict():
     good = check.Comparison(0, "a", 1.0, 3.0, (3, 3), (12, 12), 0.1)
     assert check.judge([good], 1.67)[0]
     assert "TOO SLOW" in check.judge([replace(good, delay_s=0.25)], 0.53)[1]
+    fine, text = check.judge([replace(good, delay_s=0.25)], 0.53, slower=2)
+    assert fine and "1.06 s ahead at 2 times slower" in text
     assert "NOT USABLE" in check.judge([replace(good, joint_deg=3.1)], 1.67)[1]
     # The joints are perfect, and the gripper is wrong every time.
     fine, text = check.judge([replace(good, closed=(0, 3), opened=(0, 12))], 1.67)

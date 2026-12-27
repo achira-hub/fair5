@@ -353,6 +353,47 @@ def test_workspace_edge_is_never_crossed():
     rig.check_smooth()
 
 
+@pytest.mark.parametrize(("lower", "stops"), [(4.0, False), (6.0, True)])
+def test_the_measured_tool_counts_too_and_not_only_the_command(lower, stops):
+    """An FR5 that is pressed down may still be within 5 degrees of every joint's command."""
+    rig = following("workspace.enabled=true", "workspace.min_tool_height_mm=400")
+    space = rig.controller.workspace
+    q = READY.copy()
+    while space.tool_point(q)[2] > 400 - lower:
+        q[1] += 0.001
+    # The command stands just above the table, so the joints alone find nothing wrong.
+    rig.controller._command = q - [0, 2.0, 0, 0, 0, 0]
+    rig.controller._limiter.position = rig.controller._command.copy()
+    rig.leader_deg, rig.follower_deg = rig.controller._command.copy(), q
+    rig.controller._smooth.reset(rig.leader_deg)
+    assert space.tool_point(rig.leader_deg)[2] > 405
+    out = rig.step(True)
+    assert (out.state is State.FAULT, out.abort) == (stops, stops)
+    assert (out.reason is Reason.TOOL_OUTSIDE) is stops
+
+
+def test_without_a_wish_the_fr5_brakes_and_needs_a_new_press():
+    """As at the end of a trial, while the pedal is still held."""
+    rig = following()
+    rig.run(1.0, leader_speed=5)
+    rig.leader_deg = rig.follower_deg + 5
+    before = rig.follower_deg.copy()
+    rig.leader_extra = {"wanted": False}
+    out = rig.run(1.0)
+    assert out.state is State.IDLE and out.reason is Reason.NOT_WANTED
+    assert np.abs(rig.follower_deg - before).max() < 0.6  # only the way of braking
+    rig.check_smooth()
+    rig.leader_extra = {}
+    rig.leader_deg = rig.follower_deg.copy()
+    assert rig.run(0.5).state is State.IDLE  # still the same press
+    rig.leader_extra = {"wanted": False}
+    rig.step(False)
+    assert rig.step(True).state is State.IDLE  # a new one, but nobody wants to move
+    rig.leader_extra = {}
+    rig.step(False)
+    assert rig.step(True).state is State.FOLLOWING
+
+
 @pytest.mark.parametrize(
     ("extra", "reason"),
     [

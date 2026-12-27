@@ -100,7 +100,8 @@ dataset:
 
 model:                        # A trained model, for `run` and `check-model`. See docs/INFERENCE.md.
   driver: lerobot             # LeRobot's policy server, started with `./vla serve NAME`.
-  address: tcp/127.0.0.1:7447 # This computer. An SSH tunnel leads from here to the GPU computer.
+  address: private            # A file in ~/.vla-fr5, which only you can use. The SSH tunnel that
+                              # `./vla serve` tells you leads from it to the GPU computer.
   max_gap_deg: 8.0            # The FR5 brakes if the model wants to go farther away. Cap: 30.
   options: {}                 # {mode: rtc, jpeg_quality: 90, look_again_s: 0.4, longest_wait_s: 1.0}
 

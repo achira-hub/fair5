@@ -457,7 +457,7 @@ NO_TABLE = {  # The real FR5 needs one. These poses are far below it.
     "workspace.enabled": True,
     "workspace.min_mm": [-2000.0, -2000.0, -2000.0],
     "workspace.max_mm": [2000.0, 2000.0, 2000.0],
-    "workspace.min_tool_height_mm": -2000.0,
+    "workspace.min_tool_height_mm": -1000.0,
     "workspace.no_tool": True,
 }
 ARMS = [f"leader.ip={UR3}", f"follower.ip={FR5}", f"follower.options.sdk_path={SDK}"]
@@ -521,7 +521,9 @@ def test_dry_run_teleop_command(bench, ur):
     before = bench.q_deg()
     pedal = ["inputs.hold.driver=pedal:TimedPedal", "inputs.hold.options.held_s=[[0.5, 1000]]"]
     settings = [x for setting in ARMS + pedal for x in ("--set", setting)]
-    code = "import sys; from vla_fr5.cli import main; sys.exit(main(sys.argv[1:]))"
+    # Nobody has done the tests on the page here, which have to come before the UR3 becomes loose.
+    code = "import sys; from vla_fr5 import cli, gate; gate.check_loose = lambda *_: None; "
+    code += "sys.exit(cli.main(sys.argv[1:]))"
     program = subprocess.Popen(
         [sys.executable, "-c", code, "teleop", *settings],
         stdin=subprocess.PIPE,
@@ -1095,6 +1097,7 @@ def test_the_first_ways_to_stop_on_the_page(bench, tmp_path):
          ("^Hold|^Release", lambda _: None)],
         longest_s=120,
     )  # fmt: skip
+    person.real = True  # the texts are those for real robots
     hand = ready_hand(size_deg=1.4)  # so the arms are always close enough for the next press
     try:
         start_moving(hand)
@@ -1131,6 +1134,7 @@ def test_the_motion_tests_of_the_page(bench, tmp_path, name, params, held_s, rul
     )  # fmt: skip
     asked = [rules] if rules else []
     person = Person(None, [*asked, ("^Hold", lambda _: None), ("", "go")], longest_s=120)
+    person.real = True  # the texts are those for real robots
     before = bench.q_deg()
     verdict = getattr(motion, name)(b, person)
     print(name, verdict.status, person.results)

@@ -44,7 +44,11 @@ function receive(m) {
 }
 
 async function refresh() {
-  try { app.state = await get("/api/state"); } catch (e) { return; }
+  try { app.state = await get("/api/state"); } catch (e) {
+    // Without a connection, the red box at the bottom says so. Anything else has to be read here.
+    if (!(e instanceof TypeError) && !running()) main.replaceChildren(h("div", { class: "sheet" }, h("h1", {}, "The program cannot show its state"), h("p", { class: "notice bad" }, rich(e.message)), h("p", {}, "Correct this, then reload the page.")));
+    return;
+  }
   practice.build();
   chrome();
   if (page.stale) show();
@@ -78,8 +82,9 @@ function chrome() {
   }
   nav.replaceChildren(...parts);
   nav.scrollTop = at;
-  // Not beside a checklist: there is nothing to do with the arms, and it would hide the button.
-  const checks = running() && kind === "test" && app.run.test === name && app.run.now?.checks.length;
+  // Not beside a checklist: there is nothing to do with the arms, and it would hide the button. A
+  // single point is no checklist. It stands beside something that has to be done.
+  const checks = running() && kind === "test" && app.run.test === name && app.run.now?.checks.length > 1;
   $("practice").hidden = !(s.practice && kind === "test") || Boolean(checks);
 }
 
@@ -206,14 +211,18 @@ function runView(t, run) {
     h("div", { class: "run" }, h("div", { class: "column" }, h("div", { class: "sheet" }, h("p", { class: "quiet small" }, t.title), steps, now, pedal || "", bar, status, why), joints, results), h("div", { class: "column" }, beside, box, under, views)),
     h("details", {}, h("summary", { class: "quiet" }, "Details"), log));
 
-  let buttons = [];
+  let buttons = [], asked = "", settled = 0;
   const instruct = () => {
     const n = run.now;
     if (!n) { now.replaceChildren(h("h2", {}, "Starting"), h("p", { class: "quiet" }, "This can take some seconds.")); return; }
     const ticks = n.checks.map((text) => ({ box: h("input", { type: "checkbox", onchange: update }), text }));
     buttons = Object.entries(n.buttons).map(([key, label], i) => h("button", { type: "button", class: i === 0 && key !== "skip" ? "main" : "", onclick: () => press(n, key, ticks) }, label, h("kbd", {}, i + 1)));
-    function update() { const all = ticks.every((x) => x.box.checked); if (ticks.length && buttons[0]) buttons[0].disabled = !all; }
-    main.classList.toggle("asks", ticks.length > 0);
+    // A new question takes no answer at first, as in the program: a double click must not answer it.
+    const question = JSON.stringify([n.title, n.buttons, n.checks]);
+    if (question !== asked) { asked = question; settled = Date.now() + SETTLE_MS; }
+    if (settled > Date.now()) setTimeout(() => { if (run.now === n) update(); }, settled - Date.now() + 10);
+    function update() { const all = ticks.every((x) => x.box.checked), early = Date.now() < settled; buttons.forEach((b, i) => { b.disabled = early || (i === 0 && ticks.length > 0 && !all); }); }
+    main.classList.toggle("asks", ticks.length > 1);
     now.replaceChildren(h("h2", {}, n.title), n.text && h("p", { class: n.text.includes("\n") ? "notice" : "" }, n.text),
       ticks.length ? h("ol", {}, ticks.map((x) => h("li", {}, h("label", { class: "tick" }, x.box, x.text)))) : "", h("div", { class: "buttons" }, buttons));
     update();
@@ -231,9 +240,9 @@ function runView(t, run) {
     if (v.fr5 || v.ur3 || guide?.goal) {
       box.hidden = false; stage.show(v);
       ur3Key.hidden = !v.ur3 || alone === "fr5"; fr5Key.hidden = !v.fr5 || alone === "ur3";
-      ghost.hidden = alone ? !(guide.goal && v[alone]) : !(v.target || v.follow);
-      ghost.textContent = alone ? "how it should stand" : "where the FR5 should be";
-      ghost.style.setProperty("--c", `var(--${alone || "ur3"})`);
+      ghost.hidden = guide ? !guide.goal : !(v.target || v.follow);
+      ghost.textContent = alone ? `how the ${alone.toUpperCase()} should stand` : guide ? "how the FR5 should look" : "where the FR5 should be";
+      ghost.style.setProperty("--c", `var(--${alone || (guide ? "fr5" : "ur3")})`);
     }
     steps.hidden = !guide;
     if (guide) steps.replaceChildren(...stages(guide));
@@ -272,7 +281,9 @@ function runView(t, run) {
   };
 }
 
-// Where the calibration is now. Three poses, and three things to do in each.
+const SETTLE_MS = 850; // a little longer than in the program, because the question needs time to get here
+
+// Where the calibration is now. Three or four poses, and three things to do in each.
 const STAGES = [["ur3", "UR3"], ["fr5", "FR5"], ["compare", "Compare"]];
 function stages(g) {
   const at = STAGES.findIndex(([name]) => name === g.stage);

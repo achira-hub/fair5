@@ -78,6 +78,8 @@ Measured on 2026-12-22 with URControl 3.15.8 (CB3, UR3) and FAIRINO SimMachine 3
 
 In one run, while this Mac was also busy with other work, one cycle was late. The program tolerates that: it stops at more than five within a second.
 
+Leave the computer alone while these tests run: they measure time. With all 12 cores of this Mac kept busy, a recording stopped after 5 steps with "This computer could not keep up with the control rate." That stop is right, and the test fails. Run the other tests before or after, not beside them. On 27 December 2026 the same stop came once in a complete run although no other test was running. The test then passed six times out of six.
+
 The delay from the hand has three parts: about 40 ms in the FR5, about 32 ms in the smoothing filter, and about `hand speed / (2 × motion.max_accel_deg_s2)` in the acceleration limit. The last part is usually the largest. Raising `max_accel_deg_s2` shortens it.
 
 ### FR5

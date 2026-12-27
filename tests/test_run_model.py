@@ -1,7 +1,7 @@
 """The whole `run` command with stand-ins, and the rules for when a model may move the FR5."""
 
 import json
-from dataclasses import replace
+from dataclasses import fields, replace
 
 import numpy as np
 import pytest
@@ -84,7 +84,8 @@ def results(tmp_path):
 
 def test_two_trials_with_stand_ins(tmp_path, start):
     code, text, steps = start(
-        spied(settings(), tmp_path), *TRIAL, ("Did it", 0, YES), *TRIAL, ("Did it", 0, NO),
+        spied(settings(hold="[[1.0, 2.8], [3.4, 60]]"), tmp_path),
+        *TRIAL, ("Did it", 0, YES), *TRIAL, ("Did it", 0, NO),
         ("Space: start", 0, QUIT),
     )  # fmt: skip
     assert code == 0
@@ -94,16 +95,73 @@ def test_two_trials_with_stand_ins(tmp_path, start):
     assert first["slower"] == 1 and first["delay_ms"] == [100, 100] and first["waits"] == 0
     assert "1 of   2 =  50%" in text
 
-    # Outside a trial the FR5 stands still, even while the pedal is held.
-    held = [s for s in steps if s[1] and not s[0]]
-    assert len(held) > 3
-    assert all(s[4] is None for s in held)
+    # Outside a trial the FR5 does not follow anything, although the pedal is held.
+    outside = [s for s in steps if not s[0]]
+    assert any(s[2]["hold"] for s in outside) and all(s[4] is None for s in outside)
     before = [s for s in steps[: next(i for i, s in enumerate(steps) if s[0])]]
-    assert all(np.allclose(s[3], READY_POSE_DEG, atol=0.01) for s in before if s[1])
+    assert not any(s[2]["servo_on"] for s in before)
     moved = np.array([s[2]["command_deg"] for s in steps if s[0]])
     assert np.ptp(moved, axis=0) == pytest.approx(np.full(6, 5.2), abs=1.2)
     log = (tmp_path / "log").read_text().split()
     assert log[0] == "follower_connect" and log[-2:] == ["servo_end", "close"]
+
+
+class AlwaysFar(MockModel):
+    """Wants to go on by 7 degrees, from wherever the FR5 stands, and answers at once."""
+
+    def step(self, seen, t, behind=0):
+        return np.append(seen["observation.state"][:6] + np.radians([7, 0, 0, 0, 0, 0]), 1.0)
+
+
+@pytest.mark.parametrize("how", ["key", "camera"])
+def test_the_end_of_a_trial_stops_the_fr5_although_the_pedal_is_held(
+    tmp_path, start, monkeypatch, how
+):
+    """It went on to the last target of the model, while the page asked how it had been."""
+    from vla_fr5.camera import Cameras
+
+    newest, count = Cameras.newest, [0]
+
+    def pictures(self):
+        count[0] += 1
+        old = 0.3 * (how == "camera" and count[0] > 75)
+        return {n: replace(p, t=p.t - old) for n, p in newest(self).items()}
+
+    monkeypatch.setattr(Cameras, "newest", pictures)
+    code, _, steps = start(
+        settings(), *TRIAL[: 2 if how == "key" else 1], ("Did it", 1.0, NO),
+        ("Space: start", 0, QUIT), model=AlwaysFar(),
+    )  # fmt: skip
+    last = max(i for i, s in enumerate(steps) if s[0])
+    q = np.array([s[2]["command_deg"][0] for s in steps[last:]])
+    speed = steps[last][2]["command_deg"][0] - steps[last - 1][2]["command_deg"][0]
+    assert code == 0 and speed > 0.2  # it was on its way
+    assert q[-1] - q[0] < 2.0 and q[-1] == q[-15]
+    assert steps[-1][2]["hold"] and not steps[-1][2]["servo_on"]
+
+
+def test_the_first_picture_of_a_trial_must_be_fresh_too(tmp_path, start, monkeypatch):
+    """Only the later ones were looked at. The model could move the arm because of an old one."""
+    from vla_fr5.camera import Cameras
+
+    newest, asked = Cameras.newest, []
+
+    def stale(self):
+        found = newest(self)
+        return {n: replace(p, t=p.t - 0.3 * (n == "wrist")) for n, p in found.items()}
+
+    class Asked(AlwaysFar):
+        def step(self, seen, t, behind=0):
+            asked.append(t)
+            return super().step(seen, t, behind)
+
+    monkeypatch.setattr(Cameras, "newest", stale)
+    code, text, steps = start(
+        settings(), TRIAL[0], ("cannot start yet. The wrist camera", 2.0, NO),
+        ("", 0, START_STOP), ("Space: start", 0, QUIT), model=Asked(),
+    )  # fmt: skip
+    assert code == 0 and not asked and "The model runs" not in text
+    assert any(s[2]["hold"] for s in steps) and not any(s[2]["servo_on"] for s in steps)
 
 
 def test_the_start_pose_of_the_recording_is_shown(tmp_path, start, monkeypatch):
@@ -275,7 +333,7 @@ def test_the_whole_command_in_a_real_terminal(tmp_path):
             terminal.wait_for(wanted)
             terminal.type(key)
         terminal.wait_for("1 of   1 = 100%")
-        assert terminal.program.wait(timeout=20) == 0
+        assert terminal.ends() == 0
         assert terminal.waits_for_enter()
     assert results(tmp_path)[0]["success"] is True
 
@@ -438,6 +496,86 @@ def test_the_gripper_never_opens_again_while_the_arm_trembles(noise):
             go(guide, snapshot(command=targets[max(0, i - 4)]))
             openings.append(guide.opening)
         assert np.count_nonzero(np.diff(openings)) == 1 and openings[-1] == 0
+
+
+def paced(rate, seconds=6.0, fps=30):
+    pace = run_model.Pace(fps)
+    pace.begin()
+    for i in range(round(rate * seconds)):
+        pace.step(100 + i / rate)
+    return pace
+
+
+def test_the_pace_of_the_model_is_measured():
+    assert not paced(30).whole() and not paced(30).now()
+    assert paced(29).steps_per_s == pytest.approx(29) and not paced(29).whole()
+    for wrong in (24, 40):  # a camera in weak light, and one that gives more than was asked for
+        assert f"{wrong:.1f} steps a second instead of 30" in paced(wrong).now()
+    assert paced(28).whole() and not paced(28).now()  # a little off: it ends, but does not count
+    assert not paced(10, seconds=0.5).whole() and paced(10, seconds=0.5).steps_per_s is None
+
+
+def test_a_slow_camera_ends_the_trial_and_it_does_not_count(tmp_path, start):
+    """The movement was slower than in the recordings, and nothing said so."""
+    config = settings("cameras.overhead.fps=20")
+    script = [(r"Space: start", 0, START_STOP), (r"does not count\. Space", 0, YES),
+              (r"Trial 2", 0, QUIT)]  # fmt: skip
+    code, text, _ = start(config, *script)
+    [trial] = results(tmp_path)
+    assert code == 0 and "wrong speed" in text
+    assert trial["counted"] is False and trial["success"] is None
+    assert trial["steps_per_s"] == pytest.approx(20, abs=1.5)
+
+
+def test_every_setting_that_matters_is_kept_with_a_trial(tmp_path, start):
+    config = settings()
+    # The pace is known only after a whole second of steps.
+    longer = (TRIAL[0], (r"The model runs", 1.5, START_STOP))
+    start(config, *longer, (r"Did it succeed", 0, YES), (r"Trial 2", 0, QUIT), slower=2)
+    [trial] = results(tmp_path)
+    assert trial["settings"] == json.loads(json.dumps(run_model.settings_of_trial(config)))
+    assert trial["settings"]["motion"]["max_speed_deg_s"] == config.motion.max_speed_deg_s
+    assert trial["steps_per_s"] == pytest.approx(30, abs=2)
+
+
+NOT_KEPT = {
+    "leader": "the model takes its place", "mapping": "the model speaks in angles of the FR5",
+    "inputs": "they only start and stop the FR5", "tasks": "every trial has its own",
+    "follower": "only its address and driver. The FR5 itself is in `robots`",
+    "model.driver": "the trial names the model itself", "model.address": "only where it answers",
+}  # fmt: skip
+"""Written by hand, and not taken from the program. A new setting must be in here, or be kept."""
+
+
+def every_setting(config):
+    """The section, the object that holds the value, and the name of the value."""
+    for section in fields(config):
+        value = getattr(config, section.name)
+        if section.name in NOT_KEPT:
+            continue
+        for part in value.values() if section.name == "cameras" else [value]:
+            for field in fields(part):
+                if f"{section.name}.{field.name}" not in NOT_KEPT:
+                    yield f"{section.name}.{field.name}", part, field.name
+
+
+def test_a_change_of_any_setting_shows_in_a_trial():
+    config = settings()
+    before, seen = json.dumps(run_model.settings_of_trial(config)), []
+    for name, part, field in every_setting(config):
+        old = getattr(part, field)
+        object.__setattr__(part, field, {"changed": 1} if field == "options" else "changed")
+        assert json.dumps(run_model.settings_of_trial(config)) != before, f"{name} is not kept"
+        object.__setattr__(part, field, old)
+        seen.append(name)
+    assert {"workspace.tool_offset_mm", "cameras.driver", "gripper.type", "motion.joints"} < {*seen}
+    assert len(seen) > 40 and json.dumps(run_model.settings_of_trial(config)) == before
+
+
+def test_another_plug_is_no_other_setting():
+    config, plug = settings(), {"options": {"port": "/dev/ttyUSB0"}}
+    same = replace(config, gripper=replace(config.gripper, **plug))
+    assert run_model.settings_of_trial(same) == run_model.settings_of_trial(config)
 
 
 def test_a_gripper_that_hangs_ends_the_trial(tmp_path, start, monkeypatch):

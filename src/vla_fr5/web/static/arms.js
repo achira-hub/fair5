@@ -115,7 +115,8 @@ export class Stage {
   scene(g, box, view, focus) {
     const { pose } = this;
     const guide = pose.guide, alone = guide && guide.stage !== "compare" ? guide.stage : null;
-    const both = !alone && pose.ur3 && (pose.fr5 || pose.target);
+    const wished = guide && !alone && guide.goal; // how the FR5 should look, never how it stands
+    const both = !alone && pose.ur3 && (pose.fr5 || pose.target || wished);
     const { turn, tilt, zoom } = view;
     // To compare them, both arms stand side by side as seen from the usual side.
     const beside = guide ? [Math.cos(this.home.turn), Math.sin(this.home.turn)] : [0, 1];
@@ -138,9 +139,10 @@ export class Stage {
     }
     const robots = [];
     if (alone) {
-      if (guide.goal) robots.push([alone, guide.goal, pose[alone] ? "faint" : "solid"]);
+      if (guide.goal) robots.push([alone, guide.goal, "faint"]);
       if (pose[alone]) robots.push([alone, pose[alone], "solid"]);
     }
+    if (wished) robots.push(["fr5", wished, "faint"]);
     if (pose.fr5 && !alone) robots.push(["fr5", pose.fr5, "solid"]);
     for (const q of [pose.follow, pose.target]) {
       if (q && (!pose.fr5 || q.some((x, i) => Math.abs(x - pose.fr5[i]) > 0.7))) { robots.push(["fr5", q, "faint"]); break; }
@@ -148,9 +150,12 @@ export class Stage {
     if (pose.ur3 && !alone) robots.push(["ur3", pose.ur3, "solid"]);
 
     const parts = [];
+    let ring = null; // on the axis of the joint itself, and not at the far end of the link after it
     for (const [name, q, look] of robots) {
       const arm = ARM[name], at = points(arm, q, place[name]), seen = at.map((p) => ({ p, e: eye(p) }));
       const flag = eye(at.flag), end = seen[seen.length - 1].e;
+      const now = alone ? { arm: alone, joint: guide.joint } : pose.marked;
+      if (look === "solid" && now && now.arm === name && now.joint != null) ring = { b: seen[2 * now.joint + 1].e, width: arm.thick * 0.95 * (now.joint > 2 ? 0.8 : 1) * slim };
       parts.push({ depth: (flag[2] + end[2]) / 2 - 0.01, a: end, b: flag, width: arm.thick * 0.55 * slim, look, name, flag: true });
       g.strokeStyle = colour("--shade"); g.lineCap = "round";
       if (look === "solid" && !focus) for (let i = 1; i < seen.length; i++) {
@@ -166,18 +171,16 @@ export class Stage {
     }
     // The goal lies behind the arm, so that the arm itself always stays clear.
     parts.sort((x, y) => (alone && (y.look === "faint") - (x.look === "faint")) || y.depth - x.depth);
-    const marked = alone ? { arm: alone, joint: guide.joint } : pose.marked;
-    let ring = null;
     for (const p of parts) {
-      const own = colour(p.name === "ur3" ? "--ur3" : "--fr5"), faint = p.look === "faint", pale = alone ? own : colour("--ur3");
-      g.globalAlpha = faint ? 0.33 : 1;
+      const own = colour(p.name === "ur3" ? "--ur3" : "--fr5"), faint = p.look === "faint", pale = guide ? own : colour("--ur3");
+      const old = pose.arms?.[p.name]?.stale; // its last place, which may be long ago
+      g.globalAlpha = !faint ? (old ? 0.35 : 1) : guide && !pose[p.name] ? 0.5 : 0.33; // clearer if it is the only one
       if (p.a) {
         if (!faint) { g.strokeStyle = colour("--edge"); g.lineWidth = p.width * p.b[3] + 2.5; line(p.a, p.b); }
         g.strokeStyle = faint ? pale : p.flag ? own : colour("--body"); g.lineWidth = p.width * p.b[3]; line(p.a, p.b);
       } else {
         g.fillStyle = faint ? pale : own;
         g.beginPath(); g.arc(p.b[0], p.b[1], p.width * p.b[3] * 0.62, 0, 7); g.fill();
-        if (!faint && marked && marked.arm === p.name && marked.joint != null && marked.joint + 1 === (p.joint || 1)) ring = p;
       }
     }
     g.globalAlpha = 1;
@@ -194,9 +197,11 @@ export class Stage {
     }
     if (focus) return;
     g.fillStyle = colour("--quiet"); g.font = "600 15px system-ui, sans-serif"; g.textAlign = "center";
-    for (const [name] of robots.filter((r) => r[2] === "solid")) {
+    for (const [name] of robots.filter((r) => r[2] === "solid" || (guide && !pose[r[0]]))) {
       const e = eye([place[name][0], place[name][1], 0]);
-      g.fillText(name.toUpperCase(), e[0], e[1] + 0.13 * e[3] + 12);
+      const old = pose.arms?.[name]?.stale;
+      if (old) this.label(g, `${name.toUpperCase()}: no new data`, e[0], e[1] + 0.13 * e[3] + 12, box);
+      else g.fillText(name.toUpperCase(), e[0], e[1] + 0.13 * e[3] + 12);
     }
   }
 

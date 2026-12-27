@@ -38,6 +38,8 @@ If there is a Slurm queue, `./vla` puts the GPU work into it, after it has check
 - **Small home folder.** Put this folder on a large disk. If you must keep it in your home folder, `export VLA_STORAGE=/path/to/large/disk/vla` in your `~/.bashrc` moves the downloads (about 60 GB), but not the trained models.
 - **Driver.** `setup` works with NVIDIA driver 525 or newer. For an older one, use `./vla setup cu118`.
 - **Fixed versions.** `setup` installs exactly the versions in `server/requirements-*.txt` and refuses files with another checksum. `download` takes the models and their tokenizers at fixed versions. After a change of `uv.lock`, write these lists again with `server/pin.sh`.
+- **Load only your own checkpoints.** With `./vla setup cu118`, the GPU computer gets PyTorch 2.7.1, because no newer version is built for CUDA 11.8. PyTorch before 2.10.0 has a known hole ([CVE-2026-24747, GHSA-63cw-57p8-fm3p](https://github.com/advisories/GHSA-63cw-57p8-fm3p)): a checkpoint file made for that purpose can run code, although it is loaded in the safe way. So never continue from, or serve, a checkpoint of somebody else there. With the usual packages (`cu126`), PyTorch is 2.14.1.
+- **The packages for the GPU computer have never run on a GPU.** All tests used PyTorch 2.15.0 on a Mac. `./vla selftest` is the first real test of them.
 - **GPU slices.** If `./vla info` shows a slice (MIG), you get only a part of the card. Ask for the whole card.
 - A message that TorchCodec cannot load FFmpeg is harmless. Videos are then read in another way, which can be slower. If your server offers FFmpeg 4 to 8 as a module, load it in `server/run.sh`, for example with `module load ffmpeg`.
 
@@ -59,7 +61,7 @@ It needs up to 60 GB of disk space. Afterwards you can delete the `selftest` fol
 | Option | Meaning |
 |---|---|
 | `--name NAME` | Another name than `pi05-RECORDING` |
-| `--exclude 3 17` | Leave out these episodes. Use the same ones for both models, or the comparison is not fair |
+| `--exclude 3 17` | Leave out these episodes. The program warns at every start if somebody has ticked an episode on the page that is not in this list, also if the copy was prepared before. Use the same ones for both models, or the comparison is not fair |
 | `--passes 5` | Fewer or more passes over the data |
 | `--checkpoints 4` | Keep fewer checkpoints |
 | `--seed=1` | Any LeRobot option, written with `=`. The settings are in `configs/pi05.yaml` and `configs/groot.yaml` |

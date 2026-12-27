@@ -298,6 +298,34 @@ def test_another_gripper_is_noticed(config, before, now, what):
     assert what in _what_changed([old], {"generation": "V6.0"}, new)[0]
 
 
+CAMERA = "cameras.wrist.options"
+
+
+@pytest.mark.parametrize(
+    ("before", "now", "what"),
+    [
+        ([], ["cameras.wrist.driver=usb"], "driver of camera wrist"),
+        ([f"{CAMERA}={{serial: 7}}"], [f"{CAMERA}={{serial: 8}}"], "options of camera wrist"),
+        (
+            [f"{CAMERA}={{device: /dev/v4l/by-id/usb-A}}"],
+            [f"{CAMERA}={{device: /dev/v4l/by-id/usb-B}}"], "options of camera wrist",
+        ),
+        ([f"{CAMERA}={{device: 0}}"], [f"{CAMERA}={{device: 2}}"], ""),  # another plug
+        (
+            ["workspace.tool_offset_mm=[0,0,150]"], ["workspace.tool_offset_mm=[0,0,190]"],
+            "length of the tool",
+        ),
+        (["workspace.tool_offset_mm=[0,0,150]"], ["workspace.tool_offset_mm=[0,0,153]"], ""),
+        ([], ["workspace.tool_offset_mm=[0,0,150]"], ""),  # it was not entered before
+    ],
+)  # fmt: skip
+def test_another_camera_or_tool_is_noticed(before, now, what):
+    old = load_config(overrides=[*SMALL, *before]).to_dict()
+    new = load_config(overrides=[*SMALL, *now])
+    changed = _what_changed([{"config": old, "robots": {}}], {}, new)
+    assert what in changed[0] if what else not changed
+
+
 def test_an_unknown_fr5_in_between_hides_nothing(config):
     sessions = [session(config, name)[0] for name in ("V5.0", "")]
     assert not _what_changed(sessions, {"generation": ""}, config)
@@ -336,6 +364,83 @@ def test_a_folder_that_is_no_dataset_is_never_touched(tmp_path, config, name):
     with pytest.raises(StoreError, match="not a dataset"):
         opened(tmp_path / "mine", config)
     assert file.read_text() == "important"
+
+
+FOREIGN = [
+    "images/holiday.jpg", "images/observation.images.wrist/me.png", "images/trip/frame-000001.png",
+    "meta/thesis.docx", "videos/party.mp4", "data/table.csv", ".unfinished/x",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("episodes", [0, 1])
+@pytest.mark.parametrize("name", FOREIGN)
+def test_what_somebody_puts_in_a_dataset_is_never_deleted(tmp_path, config, name, episodes):
+    """The pictures of a trip lay in `images`, and a dataset without an episode went with them."""
+    root = tmp_path / "data"
+    store = opened(root, config)
+    if episodes:
+        record(store, config, 1)
+    fill(store, config, 2)
+    store.close()
+    lost = root / "images" / "observation.images.wrist" / "episode-000001" / "frame-000000.png"
+    if episodes:  # a crash leaves such pictures
+        lost.parent.mkdir(parents=True)
+        lost.touch()
+    (root / name).parent.mkdir(parents=True, exist_ok=True)
+    (root / name).write_text("important")
+    if episodes:
+        store = opened(root, config)
+        assert not lost.exists()
+        record(store, config, 3)
+        store.close()
+        assert content(root) == [(1, 6), (3, 6)]
+    else:
+        with pytest.raises(StoreError, match="it holds"):
+            opened(root, config)
+    assert (root / name).read_text() == "important"
+
+
+def test_an_undo_removes_only_what_a_recording_makes(tmp_path, config):
+    """The program died while it saved, and somebody looked at the dataset before the next start."""
+    root = tmp_path / "data"
+    store = opened(root, config)
+    record(store, config, 1)
+    notes = [root / name for name in FOREIGN]
+    (root / "meta" / "notes.txt").write_text("before")
+    fill(store, config, 2)
+    store._begin_save()
+    store._dataset.save_episode(parallel_encoding=False)
+    store._dataset.finalize()
+    store._lock.close()  # as the system does when a program dies
+    for file in [*notes, root / "meta" / "notes.txt"]:
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("important")
+    opened(root, config).close()
+    assert all(file.read_text() == "important" for file in [*notes, root / "meta" / "notes.txt"])
+    assert content(root) == [(1, 6)] and not (root / JOURNAL / "files.json").exists()
+
+
+@pytest.mark.parametrize("text", ["[]", '["my list"]', '{"a": 1}', "half a li"])
+def test_a_list_that_is_not_ours_removes_nothing(tmp_path, config, text):
+    root = tmp_path / "data"
+    store = opened(root, config)
+    record(store, config, 1)
+    store.close()
+    (root / JOURNAL).mkdir()
+    (root / JOURNAL / "files.json").write_text(text)
+    with pytest.raises(StoreError, match="was not made by this program"):
+        opened(root, config)
+    assert content(root) == [(1, 6)] and (root / JOURNAL / "files.json").read_text() == text
+
+
+@pytest.mark.parametrize("text", ["{}", '{"total_episodes": 0}', "no json"])
+def test_the_description_of_something_else_is_no_dataset(tmp_path, config, text):
+    info = tmp_path / "mine" / "meta" / "info.json"
+    info.parent.mkdir(parents=True)
+    info.write_text(text)
+    with pytest.raises(StoreError, match="is not a dataset"):
+        opened(tmp_path / "mine", config)
+    assert info.read_text() == text
 
 
 def test_a_picture_that_never_reached_the_disk_is_noticed(tmp_path, config):

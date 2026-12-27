@@ -65,15 +65,23 @@ def compare(ur3_deg: Array, fr5_deg: Array, exact: bool = False) -> Calibration:
     sign = np.where(ur3_move * fr5_move > 0, 1, -1)
     differences = fr5_deg - sign * ur3_deg
     offset = differences.mean(axis=0)
-    if not exact:
-        rounded = np.round(offset / ROUND_TO_DEG) * ROUND_TO_DEG
-        for i in np.flatnonzero(np.abs(offset - rounded) > ROUND_WITHIN_DEG):
-            problems.append(
-                f"J{i + 1} has an offset of {offset[i]:.1f} degrees, which is not close to a "
-                f"multiple of {ROUND_TO_DEG:g}. Compare the poses again. If the offset is real, "
-                "for example because the bases are mounted at different angles, use --exact."
+    rounded = np.round(offset / ROUND_TO_DEG) * ROUND_TO_DEG
+    if exact:
+        # A turned base changes only joint 1. In every other joint, the rest is a mistake of the
+        # eye, and must not be saved as if it were real.
+        rounded[0] = offset[0]
+    for i in np.flatnonzero(np.abs(offset - rounded) > ROUND_WITHIN_DEG):
+        problems.append(
+            f"J{i + 1} has an offset of {offset[i]:.1f} degrees, which is not close to a multiple "
+            f"of {ROUND_TO_DEG:g}. Compare the poses again."
+            + (
+                " If the bases are mounted at different angles, tick that on the page, or use "
+                "--exact."
+                if i == 0
+                else ""
             )
-        offset = rounded
+        )
+    offset = rounded
     for i in np.flatnonzero(np.abs(offset) > 270):
         problems.append(
             f"J{i + 1} of the UR3 is a full turn away. Turn it back by one turn and start again."

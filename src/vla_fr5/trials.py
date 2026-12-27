@@ -1,7 +1,7 @@
 """Trials of a trained model: decides when it may move the FR5, and keeps the results.
 
     READY    Shows the next instruction. The model is switched off.
-    WAITING  Start was pressed. The trial begins when the pedal is pressed.
+    WAITING  Start was pressed. The trial begins with the next press of the pedal.
     RUNNING  The model moves the FR5. Ends with a key, after a time, or when the pedal is released.
     REVIEW   Waits for your verdict. The model is switched off.
 
@@ -55,14 +55,18 @@ class Trials:
         slower: int = 1,
         start: Callable[[str], str] = lambda task: ANY_START,
         remark: Callable[[float], str] = lambda seconds: "",
+        unfair: Callable[[], str] = lambda: "",
     ) -> None:
         """`start` names the start pose for an instruction, and `remark` adds to what is said at the
-        end of a trial. Without a `folder`, nothing is kept: for
-        dry runs. Trials at another speed stay in the file, but they do not count here."""
+        end of a trial. `unfair` says at its end why it cannot count. Without a `folder`, nothing is
+        kept: for dry runs. Trials at another speed stay in the file, but they do not count here."""
         self._tasks, self._folder, self._model = tuple(tasks), folder, model
         self._longest_s, self._say = longest_s, say
         self._chance = chance or random.Random()
-        self._start, self._remark = start, remark
+        self._start, self._remark, self._unfair = start, remark, unfair
+        self.cannot_count = ""
+        self.hindrance = ""
+        """Why a waiting trial cannot begin now, for example an old picture."""
         earlier: list[dict[str, Any]] = read_lines(folder / RESULTS) if folder else []
         if any(trial.get("model") != model for trial in earlier):
             raise TrialError(
@@ -82,6 +86,11 @@ class Trials:
     @property
     def running(self) -> bool:
         return self.stage is Stage.RUNNING
+
+    @property
+    def may_move(self) -> bool:
+        """Whether the FR5 may follow a target now."""
+        return self.running or (self.stage is Stage.WAITING and not self.hindrance)
 
     @property
     def number(self) -> int:
@@ -110,18 +119,19 @@ class Trials:
         match self.stage:
             case Stage.READY:
                 if key == START_STOP:
-                    if following:
-                        self._begin(now)
-                    else:
-                        self.stage = Stage.WAITING
-                        self._say("Hold the pedal: the model starts. Release it: it stops.")
+                    # Also with the pedal down already: only a new press lets the FR5 move.
+                    self.stage = Stage.WAITING
+                    self._say(
+                        "Hold the pedal: the model starts. Release it: it stops.\n"
+                        "If you hold it already, release it first."
+                    )
                 elif key == QUIT:
                     self.stage = Stage.FINISHED
             case Stage.WAITING:
                 if key in (START_STOP, DISCARD, QUIT):
                     self._say("Not started.")
                     self.invite()
-                elif following:
+                elif following and not self.hindrance:
                     self._begin(now)
             case Stage.RUNNING:
                 if not following:
@@ -144,6 +154,11 @@ class Trials:
             self._say(f"\a{why} The model ran for {self._seconds:.1f} s. The FR5 stood still.")
             return self.invite()
         self.stage = Stage.REVIEW
+        self.cannot_count = self._unfair()
+        if self.cannot_count:
+            self._why = why if self.cannot_count in why else f"{why} {self.cannot_count}"
+            self._say(f"\a{self._why}\n  This trial does not count. Space: go on.")
+            return
         self._say(
             f"\a{why} The model ran for {self._seconds:.1f} s.\n{self._remark(self._seconds)}"
             "  Did it succeed?  y: yes.  n: no.  d: do not count this trial."
@@ -159,6 +174,8 @@ class Trials:
         self.stage = Stage.FINISHED
 
     def _judge(self, key: str | None, facts: Callable[[], dict]) -> None:
+        if self.cannot_count and key in (START_STOP, YES, NO):
+            key = DISCARD
         if key not in (DISCARD, YES, NO):
             return
         trial = {

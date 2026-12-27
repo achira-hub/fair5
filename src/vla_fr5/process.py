@@ -113,11 +113,12 @@ class ControlProcess:
     def snapshot(self) -> np.void | None:
         return self._snapshot.read()
 
-    def send_target(self, q_rad: Array, ok: bool = True) -> None:
-        """Where the FR5 should go. Must be repeated at least every 0.1 s, or the FR5 stops."""
+    def send_target(self, q_rad: Array, go: bool, ok: bool = True) -> None:
+        """Where the FR5 should go. Must be repeated at least every 0.1 s, or the FR5 stops. Without
+        `go` it brakes, and then moves only after a new press."""
         if self._targets is None:
             raise RuntimeError("this control process follows a UR3")
-        self._targets.write(t=time.monotonic(), q_rad=q_rad, ok=ok)
+        self._targets.write(t=time.monotonic(), q_rad=q_rad, ok=ok, go=go)
 
     def reset_fault(self) -> None:
         self._resets.value += 1
@@ -170,7 +171,9 @@ class HoldInput:
     def held(self, now: float) -> bool:
         t, pressed = self._latest
         if not now - t <= self._max_age_s:
+            # Not only for later: `_read` may see a released pedal between this line and the next.
             self._was_released = False
+            return False
         return pressed and self._was_released
 
     def too_early(self, now: float) -> bool:
@@ -241,6 +244,15 @@ def _run(
         asked, seen_resets = resets.value != seen_resets, resets.value
         return asked
 
+    told = False
+
+    def tell(text: str) -> None:
+        """The first reason counts. It goes out before the clean-up, which could hang."""
+        nonlocal told
+        if not told:
+            told = True
+            errors.put(text)
+
     try:
         if targets:
             leader = TargetLeader(targets, guide_period_s)
@@ -252,6 +264,14 @@ def _run(
         hold = HoldInput(button, config.safety.hold_max_age_s)
         workers = [Worker("freedrive", 0.04, freedrive.keep_alive), hold.worker]
         # Clean-up runs in the reverse order, also when a later step fails.
+        ended = False
+
+        def end_freedrive() -> None:
+            nonlocal ended
+            if not ended:
+                ended = True
+                freedrive.end()
+
         with ExitStack() as stack:
             # Both UR3 connections first: they freeze every Python thread for a moment, and the FR5
             # drops a client that stops reading.
@@ -259,8 +279,14 @@ def _run(
             for device in (leader, freedrive, button, follower):
                 stack.callback(device.close)
                 device.connect()
+                if device is freedrive:  # connecting already starts a program on the UR3
+                    stack.callback(end_freedrive)
                 if device is leader:  # now, because this may freeze the threads as well
                     leader_details = _details(leader)
+                    if not drivers.is_mock(config.leader.freedrive_driver):
+                        kg = config.leader.payload_kg
+                        if problem := drivers.weight_problem(leader.payload_kg(), kg):
+                            raise DriverError(problem)
                     if tested is not None and leader.is_an_arm:
                         _check_robot("UR3", leader, tested)
             if tested is not None:
@@ -281,7 +307,7 @@ def _run(
             limits = JointLimits.from_config(config.limits)
             if own := follower.joint_limits_deg():
                 limits = limits.tightened(*own, config.limits.margin_deg)
-            stack.callback(freedrive.end)
+            stack.callback(end_freedrive)  # before the FR5 is closed, which takes a moment
             freedrive.start()
             for worker in workers:
                 stack.callback(worker.stop)
@@ -311,12 +337,13 @@ def _run(
                 )
             for worker in workers:
                 if worker.error:
+                    tell(str(worker.error))
                     raise worker.error
     except (DriverError, ConfigError) as e:  # expected, so the message says all
-        errors.put(str(e))
+        tell(str(e))
         sys.exit(1)
     except BaseException:
-        errors.put(traceback.format_exc())
+        tell(traceback.format_exc())
         raise
     finally:
         finish_logging()

@@ -13,8 +13,8 @@ def world():
     record = SharedRecord(mp.get_context("spawn"), TARGET)
     leader = TargetLeader(record, 0.1, clock=lambda: now[0])
 
-    def give(value, ok=True):
-        record.write(t=now[0], q_rad=np.full(6, value), ok=ok)
+    def give(value, ok=True, go=True):
+        record.write(t=now[0], q_rad=np.full(6, value), ok=ok, go=go)
 
     return now, give, leader
 
@@ -53,6 +53,16 @@ def test_its_age_is_the_age_of_the_target(world):
     give(1.0)
     now[0] += 5
     assert leader.read().t == 10.0
+
+
+def test_it_passes_on_whether_motion_is_wanted(world):
+    now, give, leader = world
+    assert not leader.read().wanted  # nobody has asked for anything yet
+    give(1.0)
+    assert leader.read().wanted
+    now[0] += 0.01
+    give(1.0, go=False)
+    assert not leader.read().wanted
 
 
 def test_it_passes_on_that_the_model_failed(world):

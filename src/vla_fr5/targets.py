@@ -14,7 +14,7 @@ import numpy as np
 from .interfaces import Leader, LeaderSample
 from .shared import SharedRecord
 
-TARGET = np.dtype([("t", "f8"), ("q_rad", "f8", 6), ("ok", "i8")])
+TARGET = np.dtype([("t", "f8"), ("q_rad", "f8", 6), ("ok", "i8"), ("go", "i8")])
 
 
 class TargetLeader(Leader):
@@ -33,7 +33,7 @@ class TargetLeader(Leader):
         self._newest_t = float("-inf")
         self._began = 0.0
         self._start = self._goal = np.full(6, np.nan)
-        self._ok = True
+        self._ok, self._go = True, False
 
     def connect(self) -> None:
         pass
@@ -48,8 +48,9 @@ class TargetLeader(Leader):
             here = self._at(now)
             self._goal = target["q_rad"].copy()
             self._start = here if np.isfinite(here).all() else self._goal
-            self._newest_t, self._began, self._ok = float(target["t"]), now, bool(target["ok"])
-        return LeaderSample(self._at(now), self._newest_t, self._ok)
+            self._newest_t, self._began = float(target["t"]), now
+            self._ok, self._go = bool(target["ok"]), bool(target["go"])
+        return LeaderSample(self._at(now), self._newest_t, self._ok, wanted=self._go)
 
     def _at(self, now: float) -> np.ndarray:
         share = min(max((now - self._began) / self._period_s, 0.0), 1.0)

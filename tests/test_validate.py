@@ -1,6 +1,10 @@
 """`validate`: a good episode passes, and each kind of damage is found and named."""
 
+import json
 import re
+import shutil
+import threading
+import time
 from dataclasses import replace
 
 import numpy as np
@@ -369,6 +373,49 @@ def test_ticks_belong_to_a_recording_and_not_to_its_name(tmp_path):
     with (cube / SESSIONS).open("a") as file:  # the recording goes on
         file.write('{"started": "Tuesday"}\n')
     assert left_out(cube) == [2, 40]
+    shutil.copytree(cube, tmp_path / "gpu" / "copied")  # to the training computer, and nothing else
+    assert left_out(tmp_path / "gpu" / "copied") == [2, 40]
     cube.rename(tmp_path / "bowl")
     assert left_out(tmp_path / "bowl") == [2, 40]
     assert left_out(recording("cube", "Friday")) == []
+
+
+def test_ticks_from_before_are_still_found(tmp_path):
+    from vla_fr5.episodes import identity, leave_out, left_out
+
+    cube = tmp_path / "cube"
+    (cube / "meta").mkdir(parents=True)
+    (cube / "meta" / "info.json").write_text("{}")
+    beside = tmp_path / "cube_report" / "left_out.json"
+    beside.parent.mkdir()
+    beside.write_text(json.dumps({"recording": identity(cube), "episodes": [3]}))
+    assert left_out(cube) == [3]
+    leave_out(cube, [])
+    assert left_out(cube) == []
+
+
+def test_ticks_that_come_at_the_same_time_all_count(tmp_path, monkeypatch):
+    from vla_fr5.web.library import Library
+
+    (tmp_path / "cube" / "meta").mkdir(parents=True)
+    library = Library(tmp_path, tmp_path)
+    monkeypatch.setattr(library, "_episode", lambda *_: None)
+    read = library.left_out
+    monkeypatch.setattr(library, "left_out", lambda name: (read(name), time.sleep(0.02))[0])
+    threads = [threading.Thread(target=library.leave_out, args=("cube", n, True)) for n in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert read("cube") == list(range(8))
+
+
+def test_old_readings_are_noticed():
+    e = make()
+    ages = {**e.ages_s, "follower": e.ages_s["follower"] + 0.05}
+    assert any(
+        "angles of the FR5 were" in x for x in check_numbers(replace(e, ages_s=ages)).warnings
+    )
+    assert not any("angles of the FR5 were" in x for x in check_numbers(e).warnings)
+    ages = {**e.ages_s, "gripper": np.full(len(e.time_s), 0.4)}
+    assert any("gripper gave no new" in x for x in check_numbers(replace(e, ages_s=ages)).errors)

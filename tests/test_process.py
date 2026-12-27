@@ -411,6 +411,22 @@ def test_an_old_answer_of_the_pedal_never_counts():
         assert not hold.held(time.monotonic())
 
 
+def test_a_pedal_that_is_seen_released_at_this_very_moment_does_not_count_as_held():
+    """Its last sign of life is too old. Between two lines of `held`, the thread sees a release."""
+    button = MockButton()
+    hold = HoldInput(button, max_age_s=0.1)
+    for button.down in (False, True):
+        hold._read()
+    assert hold.held(time.monotonic())
+
+    class Interrupted(HoldInput):
+        def __setattr__(self, name, value):
+            super().__setattr__(name, True if name == "_was_released" else value)
+
+    hold.__class__ = Interrupted
+    assert not hold.held(time.monotonic() + 1)
+
+
 @pytest.mark.parametrize("clock", [time.time, lambda: float("nan"), lambda: float("inf")])
 def test_a_pedal_with_the_wrong_clock_never_counts(clock):
     """With such a time, a silent pedal would count as pressed for ever."""
@@ -527,6 +543,18 @@ def test_a_pedal_with_a_time_that_is_no_number_is_a_driver_error(value):
     button.read = lambda: None  # type: ignore[method-assign, assignment, return-value]
     with pytest.raises(DriverError, match="the pedal does not answer"):
         read_pedal(button)
+
+
+@pytest.mark.parametrize("value", ["0", "False", -1, 1, 0, None, float("nan"), [False]])
+def test_only_true_and_false_say_whether_the_pedal_is_pressed(value):
+    """Python takes the text "0" for true, and so it would do with most mistakes in a driver."""
+    button = MockButton()
+    button.read = lambda: ButtonSample(value, time.monotonic())  # type: ignore[method-assign]
+    with pytest.raises(DriverError, match="not True or False"):
+        read_pedal(button)
+    for right in (True, False, np.True_, np.False_):
+        button.read = lambda now=right: ButtonSample(now, time.monotonic())  # type: ignore[method-assign, misc]
+        assert read_pedal(button).pressed is bool(right)
 
 
 @pytest.mark.parametrize(

@@ -123,6 +123,10 @@ def leave_out_empty_cameras() -> None:
     PI05Policy.validate_chunk_input_features = check
 
 
+ROBOT_FOLDER = ".vla-fr5"
+"""In the home folder of the robot computer. The same as in `vla_fr5/remote_model.py`."""
+
+
 def private_address(folder: Path) -> str:
     """A file instead of a port. Every user of this computer can reach a port, and could use the
     model, or take its place before it starts. `folder` belongs to you alone, so only you can, and
@@ -133,9 +137,9 @@ def private_address(folder: Path) -> str:
 def tunnel(address: str) -> str:
     """The command for the robot computer. Under Slurm, the way leads through the login computer.
 
-    It ends at once if another program has the port there already. Otherwise it would seem to work,
-    and the robot would talk to that other program. For this, the address before the port matters:
-    without it, `ssh` is content if it gets the port of only one of 127.0.0.1 and ::1."""
+    On the robot computer, too, it ends in a file inside a folder that belongs to one user alone.
+    With a port, every other user there could answer in place of the model, and so move the FR5.
+    `ssh` replaces the file of an earlier tunnel, and ends at once if it cannot make its own."""
     if address.startswith(PRIVATE):
         there = shlex.quote(address.removeprefix(PRIVATE))
     else:
@@ -143,7 +147,12 @@ def tunnel(address: str) -> str:
     me, here = getpass.getuser(), os.environ.get("SLURMD_NODENAME") or socket.gethostname()
     login = os.environ.get("SLURM_SUBMIT_HOST")
     through = f"-J {me}@{login} " if login and login != here else ""
-    return f"ssh -N -o ExitOnForwardFailure=yes {through}-L 127.0.0.1:7447:{there} {me}@{here}"
+    options = "-o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes"
+    end = f'"$HOME/{ROBOT_FOLDER}/model"'
+    return (
+        f"mkdir -p -m 700 ~/{ROBOT_FOLDER} && "
+        f"ssh -N {options} {through}-L {end}:{there} {me}@{here}"
+    )
 
 
 def warn_if_useless(checkpoint: Path) -> None:

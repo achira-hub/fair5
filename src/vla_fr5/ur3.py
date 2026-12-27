@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import socket
+import threading
 import time
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -13,12 +15,15 @@ import numpy as np
 from .interfaces import DriverError, Freedrive, Leader, LeaderSample
 from .network import TIMEOUT_S, check_reachable
 
+log = logging.getLogger(__name__)
 RATE_HZ = 125.0
 DATA_PORT = 30004
 ASK_FOR_VERSION_2 = b"\x00\x05V\x00\x02"
 """The first message of the protocol. It only asks, so nothing can move."""
 ROBOT_MODE_RUNNING = 7
 SAFETY_NORMAL, SAFETY_REDUCED = 1, 2
+EMERGENCY_STOPS = (6, 7)
+"""Values of `safety_mode`: the emergency stop of the system, and that of the robot."""
 LONG_AGO_S = 0.5
 NEXT_PACKET_S = 0.05
 HAND_GUIDING_BIT = 4
@@ -26,6 +31,16 @@ HAND_GUIDING_BIT = 4
 STATUS_HZ = 25.0
 WATCHDOG_HZ = 5.0
 """The UR3 leaves freedrive if it hears nothing for 1 / WATCHDOG_HZ seconds."""
+SILENT_S = 0.5
+"""A line on which nothing arrives for so long is dead. The UR3 sends every 40 ms."""
+CONFIRM_S = 1.0
+"""So long the UR3 may need to say that it is stiff again."""
+END_S = 3.0
+"""The library may wait for ever for a UR3 that no longer answers."""
+NOT_RUNNING = (
+    "not running. On its pendant: switch it on, release the brakes, and look for a protective or "
+    "emergency stop."
+)
 _UNLOCK = "If the pendant shows a protective stop, make sure the area is safe and unlock it there."
 
 
@@ -62,6 +77,24 @@ def _check_answers(ip: str) -> None:
         )
 
 
+def _in_time(call: Callable[[], object], limit_s: float) -> bool:
+    """False if it has not come back by then. Its own error is raised here."""
+    failed: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            call()
+        except BaseException as e:
+            failed.append(e)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(limit_s)
+    if failed:
+        raise failed[0]
+    return not thread.is_alive()
+
+
 def _payload_kg(ip: str) -> float:
     from rtde_receive import RTDEReceiveInterface
 
@@ -70,6 +103,13 @@ def _payload_kg(ip: str) -> float:
         return rx.getPayload()
     finally:
         rx.disconnect()
+
+
+def _runs(rx: Any) -> bool:
+    return rx.getRobotMode() == ROBOT_MODE_RUNNING and rx.getSafetyMode() in (
+        SAFETY_NORMAL,
+        SAFETY_REDUCED,
+    )
 
 
 class Ur3Leader(Leader):
@@ -89,9 +129,14 @@ class Ur3Leader(Leader):
 
     def details(self) -> str:
         text = self.version()
-        with contextlib.suppress(Exception):  # older PolyScope versions do not know this one
-            text += f". It expects a weight of {_payload_kg(self._ip):g} kg on its flange"
+        if (kg := self.payload_kg()) is not None:
+            text += f". It expects a weight of {kg:g} kg on its flange"
         return text
+
+    def payload_kg(self) -> float | None:
+        with contextlib.suppress(Exception):  # older PolyScope versions do not know this one
+            return _payload_kg(self._ip)
+        return None
 
     def version(self) -> str:
         from dashboard_client import DashboardClient
@@ -139,11 +184,8 @@ class Ur3Leader(Leader):
             self._t = min(now, max(self._looked, self._t + stamp - self._stamp))
         self._stamp, self._looked = stamp, now
         q = np.array(self._rx.getActualQ(), float)
-        ok = self._rx.getRobotMode() == ROBOT_MODE_RUNNING and self._rx.getSafetyMode() in (
-            SAFETY_NORMAL,
-            SAFETY_REDUCED,
-        )
-        return LeaderSample(q, self._t, ok)
+        stop = self._rx.getSafetyMode() in EMERGENCY_STOPS
+        return LeaderSample(q, self._t, _runs(self._rx), stop)
 
     def close(self) -> None:
         if self._rx is not None:
@@ -169,8 +211,10 @@ class Ur3Freedrive(Freedrive):
         from rtde_control import RTDEControlInterface
         from rtde_receive import RTDEReceiveInterface
 
-        fields = ["timestamp", "robot_status_bits"]
+        fields = ["timestamp", "robot_status_bits", "robot_mode", "safety_mode"]
         self._rx = _connect(self._ip, lambda: RTDEReceiveInterface(self._ip, STATUS_HZ, fields))
+        if not _runs(self._rx):  # the library would only wait for its program, and say nothing
+            raise DriverError(f"the UR3 is {NOT_RUNNING}")
         self._rc = _connect(self._ip, lambda: RTDEControlInterface(self._ip, RATE_HZ))
 
     def start(self) -> None:
@@ -202,19 +246,47 @@ class Ur3Freedrive(Freedrive):
             raise DriverError(f"the UR3 left freedrive. {_UNLOCK}")
 
     def end(self) -> None:
-        if self._rc is None:
+        rc = self._rc
+        if rc is None:
             return
+        if not self._sends():
+            # Nothing gets there any more, and the calls below would wait for ever. The UR3 has
+            # heard nothing for longer than its watchdog allows, so it should have braked by itself.
+            # But nobody can see that from here.
+            raise self._perhaps_loose("no longer answers. It should have locked itself")
+
+        def end() -> None:
+            try:
+                if rc.isProgramRunning():
+                    rc.endTeachMode()
+            finally:
+                # Ending the program also ends freedrive, should the call above have failed.
+                rc.stopScript()
+
+        _in_time(end, END_S)
+        until = time.monotonic() + CONFIRM_S
+        while not self._sends() or self._loose():  # only what it says itself now is a proof
+            if time.monotonic() > until:
+                raise self._perhaps_loose("did not confirm that hand-guiding has ended")
+
+    def _perhaps_loose(self, why: str) -> DriverError:
+        text = f"the UR3 {why}. KEEP HOLDING IT until you feel that it is stiff. {_UNLOCK}"
+        log.error(text)  # there may be another error already, which is then the one that is shown
+        return DriverError(text)
+
+    def _sends(self) -> bool:
         try:
-            if self._rc.isProgramRunning():
-                self._rc.endTeachMode()
-        finally:
-            # Ending the program also ends freedrive, should the call above have failed.
-            self._rc.stopScript()
+            before, end = self._rx.getTimestamp(), time.monotonic() + SILENT_S
+            while self._rx.isConnected() and time.monotonic() < end:
+                if self._rx.getTimestamp() != before:
+                    return True
+                time.sleep(0.005)
+        except Exception:
+            log.debug("the UR3 does not answer", exc_info=True)
+        return False
 
     def close(self) -> None:
-        if self._rc is not None:
-            self._rc.disconnect()
-            self._rc = None
-        if self._rx is not None:
-            self._rx.disconnect()
-            self._rx = None
+        rc, rx, self._rc, self._rx = self._rc, self._rx, None, None
+        for line in (rc, rx):
+            if line is not None and not _in_time(line.disconnect, END_S):
+                log.warning("a connection to the UR3 could not be closed")

@@ -15,7 +15,7 @@ from vla_fr5.check import run_check
 from vla_fr5.config import ConfigError, GripperInputConfig, load_config
 from vla_fr5.drivers import with_mocks
 from vla_fr5.interfaces import DriverError
-from vla_fr5.mocks import MockFollower, MockLeader
+from vla_fr5.mocks import MockCamera, MockFollower, MockLeader
 from vla_fr5.ur3 import Ur3Leader
 
 A = np.array([10.0, -80.0, 80.0, -90.0, -80.0, 5.0])
@@ -43,6 +43,38 @@ def test_check_passes_and_shows_both_arms(arms):
     passed, text = check()
     assert passed and "FAIL" not in text
     assert "J2     -80.00    -80.00    -80.00       +0.00    -260 to 80\n" in text
+
+
+@pytest.mark.parametrize(
+    ("own", "ours", "right", "text"),
+    [(1.2, 0.0, False, "says 1.2 kg, but leader.payload_kg is 0 kg"), (0.55, 0.5, True, "0.55 kg"),
+     (None, 0.5, True, "Compare that with its pendant"), (0.0, None, True, "is not set"),
+     (float("nan"), 0.5, False, "would sink or rise")],
+)  # fmt: skip
+def test_the_weight_on_the_ur3_must_be_the_same_in_both_places(
+    arms, monkeypatch, own, ours, right, text
+):
+    """With a wrong one, it sinks or rises as soon as it is loose."""
+    leader, _ = arms
+    leader.payload_kg = lambda: own
+    lines = []
+    config = dataclasses.replace(with_mocks(load_config()), cameras={})
+    config = dataclasses.replace(
+        config, leader=dataclasses.replace(config.leader, driver="ur3_rtde", payload_kg=ours)
+    )
+    assert run_check(config, 0.3, lines.append) is right
+    assert text in next(line for line in lines if "UR3 weight" in line)
+
+
+def test_a_camera_that_repeats_one_picture_fails(arms, monkeypatch):
+    camera = MockCamera()
+    monkeypatch.setattr(drivers, "make_cameras", lambda c: {"overhead": camera})
+    config = with_mocks(load_config())
+    config = dataclasses.replace(config, cameras={"overhead": config.cameras["overhead"]})
+    for camera.frozen in (False, True):
+        lines = []
+        assert run_check(config, 0.1, lines.append) is not camera.frozen
+    assert "repeats the same picture" in "\n".join(lines)
 
 
 def test_check_never_asks_for_motion(arms):
@@ -144,7 +176,12 @@ def test_older_polyscope_does_not_know_its_model(monkeypatch):
 
     module = types.SimpleNamespace(DashboardClient=Dashboard)
     monkeypatch.setitem(sys.modules, "dashboard_client", module)
-    assert Ur3Leader("127.0.0.1").details() == "CB3, PolyScope 3.5.1"  # and nobody listens there
+
+    def nobody_listens(ip):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr("vla_fr5.ur3._payload_kg", nobody_listens)
+    assert Ur3Leader("127.0.0.1").details() == "CB3, PolyScope 3.5.1"
 
 
 @pytest.mark.parametrize(
@@ -328,3 +365,12 @@ def test_real_arm_does_not_move_without_a_calibration():
         drivers.check_motion_setup(load_config(None, settings))
     settings.append("workspace.tool_offset_mm=[0,0,120]")
     drivers.check_motion_setup(load_config(None, settings))
+
+
+def test_different_angles_of_the_bases_change_only_joint_1():
+    """What the eye was wrong by in the other joints must not be saved as if it were real."""
+    ur3 = np.array([[0.0, -90, 90, -90, -90, 0], [30.0, -120, 60, -60, -60, 30]])
+    found = compare(ur3, ur3 + [37, 7, -7, 8, 6, 0], exact=True)
+    assert found.offset_deg == (37, 0, 0, 0, 0, 0)
+    with pytest.raises(CalibrationError, match="J2 has an offset of 20"):
+        compare(ur3, ur3 + [37, 20, 0, 0, 0, 0], exact=True)

@@ -46,6 +46,8 @@ NAMES = (
 )
 """`squeeze` is the gripper input, `gripper` the opening. `covered`: number of a camera, from 1."""
 WAVE_DEG, WAVE_S = 12.0, 8.0
+WATCHDOG_S = 0.2
+"""As long as a real UR3 stays loose without a word from the program."""
 
 
 class Panel:
@@ -81,7 +83,7 @@ class Panel:
 class PracticeLeader(MockLeader):
     def __init__(self, panel: str, ip: str | None = None) -> None:
         super().__init__(ip)
-        self._panel = Panel(panel)
+        self._panel = PracticeFreedrive.panel = Panel(panel)
 
     def connect(self) -> None:
         _plugged(self._panel, "UR3")
@@ -93,18 +95,35 @@ class PracticeLeader(MockLeader):
         self.pose_deg = self._panel.arm("ur3")
         self.wave_deg = WAVE_DEG if self._panel["wave"] else 0.0
         self.wave_period_s = WAVE_S
-        return super().read()
+        return dataclasses.replace(super().read(), emergency_stop=not self.ok)
 
 
 class PracticeFreedrive(Freedrive):
-    """Nothing to do: the arm on the screen can always be moved."""
+    """The arm on the screen can always be moved. But as with a real UR3, hand-guiding does not
+    begin with a stopped one, and ends for good if it is stopped or its cable is pulled."""
+
+    panel: Panel | None = None
+    """That of the practice UR3 in the same process."""
+    _heard = 0.0
 
     def __init__(self, ip: str | None = None, payload_kg: float = 0.0, payload_cog_m=()) -> None:
         pass
 
-    def connect(self) -> None: ...
+    def connect(self) -> None:
+        if self.panel:
+            _plugged(self.panel, "UR3")
+            if self.panel["ur3_stop"]:
+                raise DriverError("the practice UR3 is in emergency stop. Clear it at the bottom")
+
     def start(self) -> None: ...
-    def keep_alive(self) -> None: ...
+
+    def keep_alive(self) -> None:
+        now = time.monotonic()
+        if not self.panel or self.panel["ur3_cable"]:
+            self._heard = now
+        if (self.panel and self.panel["ur3_stop"]) or now - self._heard > WATCHDOG_S:
+            raise DriverError("the practice UR3 left hand-guiding. Set it back to normal below")
+
     def end(self) -> None: ...
     def close(self) -> None: ...
 
@@ -121,10 +140,13 @@ class PracticeFollower(MockFollower):
         super().connect()
 
     def read(self) -> FollowerSample:
-        stopped = bool(self._panel["fr5_stop"])
+        stopped = bool(self._panel["fr5_stop"])  # 2: a collision instead of the red button
         self.frozen = not self._panel["fr5_cable"]
         self.stuck = stopped
-        self.status = {"emergency_stop": stopped, "ready": not stopped}
+        crash = self._panel["fr5_stop"] == 2
+        self.status = {
+            "emergency_stop": stopped and not crash, "collision": crash, "ready": not stopped,
+        }  # fmt: skip
         if not self.in_servo:
             self.q_deg = self._panel.arm("fr5")
             self._goal = self.q_deg.copy()

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import time
 
+import numpy as np
+
 from .interfaces import Button, ButtonSample, DriverError
 
 
@@ -15,14 +17,19 @@ def read_pedal(button: Button, name: str = "pedal") -> ButtonSample:
     """
     try:
         sample = button.read()
-        sample = ButtonSample(bool(sample.pressed), float(sample.t))
+        pressed, t = sample.pressed, float(sample.t)
     except DriverError:
         raise
     except Exception as e:
         raise DriverError(f"the {name} does not answer: {type(e).__name__}: {e}") from e
-    if not sample.t <= time.monotonic():
+    if not isinstance(pressed, (bool, np.bool_)):  # "0", -1 and NaN would all count as pressed
+        raise DriverError(
+            f"the driver of the {name} gives {pressed!r}, and not True or False. So nobody knows "
+            "whether it is pressed"
+        )
+    if not t <= time.monotonic():
         raise DriverError(
             f"the driver of the {name} gives a time that is no number or lies in the future. "
             "It has to come from time.monotonic()"
         )
-    return sample
+    return ButtonSample(bool(pressed), t)

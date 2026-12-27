@@ -80,8 +80,12 @@ def write(form: dict[str, Any], file: Path, calibration: Path | None) -> None:
     if not tasks:
         raise ConfigError("write at least one task")
     data["tasks"] = tasks
-    if address := str(form["model"]).strip():
+    # An address that nobody has chosen is not written down, because the usual one can change.
+    address = str(form["model"]).strip()
+    if address and address != load_config().model.address:
         data.setdefault("model", {})["address"] = address
+    elif isinstance(data.get("model"), dict):
+        data["model"].pop("address", None)
 
     before = file.with_name(f"{file.stem}.before.yaml")
     text = HEADER.format(before=before.name) + yaml.safe_dump(
@@ -111,6 +115,15 @@ def _table(form: dict[str, Any], data: dict[str, Any]) -> None:
         space["tool_offset_mm"] = [0.0, 0.0, 0.0]
     else:
         tip = [_or_none(x, "Tool tip") for x in form["tool_offset_mm"]]
+        if None in tip and any(x is not None for x in tip):
+            raise ConfigError(
+                "Tool tip: give all three numbers. Write 0 for a side to which it does not reach"
+            )
+        if any(x is not None for x in tip) and not tip[2]:
+            raise ConfigError(
+                'Tool tip: the number for "out" is how far the tip is from the flange. It cannot '
+                "be 0. If nothing at all is mounted, tick that instead"
+            )
         space["tool_offset_mm"] = [x or 0.0 for x in tip]
     if form["min_tool_height_mm"] is None or not str(form["min_tool_height_mm"]).strip():
         if space.get("min_tool_height_mm") is not None:

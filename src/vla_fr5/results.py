@@ -12,7 +12,7 @@ from pathlib import Path
 from statistics import NormalDist
 from typing import Any
 
-from .store import read_lines
+from .store import read_lines, unreadable_lines
 from .trials import RESULTS, TrialError, counted, rate, wilson
 
 HARDLY_MOVED_DEG = 2.0
@@ -20,11 +20,12 @@ ENOUGH_TRIALS = 10
 """With fewer, one lucky trial decides."""
 ENOUGH_FOR_A_TASK = 5
 """With fewer in one of the tasks, two equal models look different in more than 5% of cases."""
-RARE = 0.01
+RARE = 0.008
 """A winner is named if two equal models would differ as much in at most so many cases. Not in the
 usual 5%, because people look again after every few trials, and stop as soon as there is a winner.
 Even if somebody looks after every single trial, up to 100 with each model, two equal models then
-get a winner in at most 5% of all comparisons."""
+get a winner in at most 5% of all comparisons: 4.7% if both succeed in half of the trials, and less
+for every other rate. With 1% here, it would be 5.8%."""
 LONG_ENOUGH_S = 3.0
 """A shorter trial was stopped for another reason, before the arm could get anywhere."""
 
@@ -88,10 +89,18 @@ def read_groups(folders: Sequence[Path]) -> list[Group]:
 
 
 def never_counted(folders: Sequence[Path]) -> list[str]:
-    """Speeds at which there were trials, but none that counts. They must not vanish either."""
+    """Speeds at which there were trials, but none that counts, and trials that cannot be read. They
+    must not vanish either."""
     lines = []
     for folder in folders:
         every = read_lines(folder / RESULTS)
+        damaged = sum(t.get("counted", True) for t in every) - len(counted(every))
+        damaged += unreadable_lines(folder / RESULTS)
+        if damaged:
+            lines.append(
+                f"WARNING: {folder.name}: {damaged} trials in {RESULTS} cannot be read, so they "
+                "are missing here."
+            )
         speeds = {t["slower"] for t in counted(every)}
         out = Counter(t.get("slower") for t in every if not t.get("counted", True))
         for slower, number in out.items():
@@ -158,17 +167,36 @@ def same_model_elsewhere(folder: Path, model: str) -> list[str]:
     )
 
 
-SETTINGS = {"max_speed_deg_s": "the speed limit", "options": "the options of the model"}
+SETTINGS = {
+    "motion.max_speed_deg_s": "the speed limit", "model.options": "the options of the model",
+    "dataset.max_episode_s": "the longest time of a trial",
+}  # fmt: skip
+"""In words. Every other setting has the name that it has in the file."""
 
 
 def settings_that_differ(trials: Sequence[dict[str, Any]]) -> str:
     """Which settings were not the same in all of these trials, in words."""
+    found = [_flat(t) for t in trials]
     changed = [
-        text
-        for name, text in SETTINGS.items()
-        if len({json.dumps(t.get(name), sort_keys=True) for t in trials}) > 1
+        SETTINGS.get(name, name)
+        for name in dict.fromkeys(name for one in found for name in one)
+        if len({one.get(name) for one in found}) > 1
     ]
     return " and ".join(changed)
+
+
+def _flat(trial: dict[str, Any]) -> dict[str, str]:
+    values = {
+        f"{part}.{name}": value
+        for part, inside in (trial.get("settings") or {}).items()
+        for name, value in inside.items()
+    }
+    if not values:  # older results have only these two
+        values = {
+            "motion.max_speed_deg_s": trial.get("max_speed_deg_s"),
+            "model.options": trial.get("options"),
+        }
+    return {name: json.dumps(value, sort_keys=True) for name, value in values.items()}
 
 
 def judge(best: Group, other: Group, pairs: int = 1) -> str:

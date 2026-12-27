@@ -13,8 +13,10 @@ import hashlib
 import importlib.metadata
 import json
 import logging
+import math
 import os
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
@@ -31,9 +33,19 @@ from .dataset_fields import VIDEO_CODEC, build_features
 PARTS = ("data", "images", "meta", "videos")
 JOURNAL = ".unfinished"
 SESSIONS, EPISODES = "meta/vla_fr5_sessions.jsonl", "meta/vla_fr5_episodes.jsonl"
+MADE = re.compile(
+    r"data/chunk-\d+/file-\d+\.parquet"
+    r"|videos/[^/]+/chunk-\d+/file-\d+\.mp4"
+    r"|images/observation\.images\.[^/]+/episode-\d{6,}/frame-\d{6,}\.png"
+    r"|meta/episodes/chunk-\d+/file-\d+\.parquet"
+    r"|meta/(info\.json|stats\.json|tasks\.parquet|vla_fr5_(sessions|episodes)\.jsonl)"
+)
+"""The files that LeRobot and this program make while they record. Nothing else in the folder is
+ever removed or put back: it belongs to somebody."""
 NO_SENSOR = "the command of one step before, there is no sensor"
 PLUGS = {"port", "device", "address", "ip", "host", "path", "url"}
 """Options of a gripper that only say where it is plugged in. That may change every day."""
+SAME_TOOL_MM = 5.0
 ENCODER_THREADS = 2
 """The rest of the processor is for the control loop, which also runs while an episode is saved."""
 
@@ -115,7 +127,7 @@ class Store:
         from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
         info = self.root / "meta" / "info.json"
-        episodes = json.loads(info.read_text())["total_episodes"] if info.is_file() else 0
+        episodes = _episodes_in(info) if info.is_file() else 0
         options: dict[str, Any] = {
             "root": self.root,
             "rgb_encoder": RGBEncoderConfig(vcodec=VIDEO_CODEC),
@@ -126,7 +138,7 @@ class Store:
         if episodes:
             self._dataset = LeRobotDataset.resume(name, **options)
             self._check_same_kind()
-            shutil.rmtree(self.root / "images", ignore_errors=True)  # pictures of a lost episode
+            self._remove([p for p in self._files() if "images" in p.relative_to(self.root).parts])
         else:
             self._clear_empty_dataset()
             self._dataset = LeRobotDataset.create(
@@ -144,10 +156,30 @@ class Store:
         if not self.root.exists():
             return
         info, images = self.root / "meta" / "info.json", self.root / "images"
-        files = [p for p in self.root.rglob("*") if not p.is_dir() and p != info]
-        if not all(info.is_file() and images in p.parents for p in files):
-            raise StoreError(f"{self.root} is not a dataset, and it is not empty. Choose another.")
-        shutil.rmtree(self.root)
+        files = [p for p in self.root.rglob("*") if not p.is_dir() or p.is_symlink()]
+        lost = [p for p in self._files() if images in p.parents]
+        if other := [p for p in files if not info.is_file() or p not in (info, *lost)]:
+            raise StoreError(
+                f"{self.root} is not a dataset, and it is not empty: it holds "
+                f"{other[0].relative_to(self.root)}. Choose another."
+            )
+        self._remove(files)
+        try:
+            for folder in [*sorted(self.root.rglob("*"), reverse=True), self.root]:
+                folder.rmdir()
+        except OSError:
+            raise StoreError(
+                f"somebody has just put something in {self.root}. Look at it"
+            ) from None
+
+    def _remove(self, files: list[Path]) -> None:
+        """These files, and the folders for pictures that are empty then."""
+        for file in files:
+            file.unlink()
+        images = self.root / "images"
+        for folder in [*sorted((p for p in images.rglob("*") if p.is_dir()), reverse=True), images]:
+            with contextlib.suppress(OSError):  # not empty, so it is not ours
+                folder.rmdir()
 
     def _check_same_kind(self) -> None:
         meta = self._dataset.meta
@@ -272,7 +304,11 @@ class Store:
     # --- all or nothing -------------------------------------------------------------------------
 
     def _files(self) -> list[Path]:
-        return [p for part in PARTS for p in (self.root / part).rglob("*") if p.is_file()]
+        """Those that a recording makes. See `MADE`."""
+        return [
+            p for part in PARTS for p in (self.root / part).rglob("*")
+            if MADE.fullmatch(p.relative_to(self.root).as_posix()) and p.is_file()
+        ]  # fmt: skip
 
     def _begin_save(self) -> None:
         """Note every file there is now, and copy the few that saving an episode changes.
@@ -280,10 +316,10 @@ class Store:
         The list is written last and removed first, so it exists only while an undo is possible.
         """
         journal = self.root / JOURNAL
-        shutil.rmtree(journal, ignore_errors=True)
-        journal.mkdir()
-        for file in (self.root / "meta").iterdir():
-            if file.is_file():
+        self._remove_journal()
+        journal.mkdir(exist_ok=True)
+        for file in self._files():
+            if file.parent == self.root / "meta":
                 shutil.copy2(file, journal / file.name)
         names = [str(p.relative_to(self.root)) for p in [*self._files(), *self._temporary()]]
         new = journal / "files.new"
@@ -293,8 +329,7 @@ class Store:
 
     def _end_save(self) -> None:
         os.sync()  # the episode must be on the disk before the way back is removed
-        (self.root / JOURNAL / "files.json").unlink()
-        shutil.rmtree(self.root / JOURNAL)
+        self._remove_journal()
         os.sync()  # or a power cut now could bring the way back again, and undo this episode
 
     def _undo_interrupted_save(self) -> None:
@@ -302,19 +337,44 @@ class Store:
         if not (self.root / "meta" / "info.json").is_file():
             return  # no dataset, so nothing in here is ours
         if (journal / "files.json").is_file():
-            before = set(json.loads((journal / "files.json").read_text()))
+            before = self._noted(journal / "files.json")
             for file in self._files():
                 if str(file.relative_to(self.root)) not in before:
                     file.unlink()
-            for file in journal.iterdir():
-                if file.name != "files.json":
-                    shutil.copy2(file, self.root / "meta" / file.name)
+            for file in self._in_journal():
+                shutil.copy2(file, self.root / "meta" / file.name)
             for folder in self._temporary():  # only what this save has made
                 if folder.name not in before:
                     shutil.rmtree(folder, ignore_errors=True)
             os.sync()
-            (journal / "files.json").unlink()
-        shutil.rmtree(journal, ignore_errors=True)
+        self._remove_journal()
+
+    def _noted(self, file: Path) -> set[str]:
+        """What was there before the save. It decides what is removed, so it must be ours."""
+        try:
+            names = json.loads(file.read_text())
+        except ValueError:
+            names = None
+        if not isinstance(names, list) or "meta/info.json" not in names:
+            raise StoreError(
+                f"{file.parent} was not made by this program, or it is damaged. Look at what is in "
+                "it, and move it somewhere else. Nothing was changed."
+            )
+        return {str(name) for name in names}
+
+    def _in_journal(self) -> list[Path]:
+        """The copies of the files that a save changes."""
+        found = (self.root / JOURNAL).glob("*")
+        return [p for p in found if MADE.fullmatch(f"meta/{p.name}") and p.is_file()]
+
+    def _remove_journal(self) -> None:
+        """The list goes first: without it, nothing is undone any more. If somebody has put
+        something else in there, it stays."""
+        journal = self.root / JOURNAL
+        for file in (journal / "files.json", journal / "files.new", *self._in_journal()):
+            file.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            journal.rmdir()
 
     def _temporary(self) -> list[Path]:
         """LeRobot makes its videos in folders like tmp3k9_x2ab. A crash leaves them behind. A
@@ -349,6 +409,29 @@ class Store:
             raise StoreError("the episode is missing in the list of episodes")
 
 
+def _episodes_in(info: Path) -> int:
+    try:
+        found = json.loads(info.read_text())
+        made_by_lerobot = "codebase_version" in found
+        episodes = int(found["total_episodes"])
+    except (ValueError, KeyError, TypeError):
+        made_by_lerobot, episodes = False, 0
+    if not made_by_lerobot:
+        raise StoreError(
+            f"{info.parent.parent} is not a dataset: LeRobot has not made its {info.name}, or it "
+            "is damaged. Choose another folder."
+        )
+    return episodes
+
+
+def lasting(options: Any) -> Any:
+    """The options of a device without those that only say where it is plugged in today. A name of
+    the kind /dev/v4l/by-id/... stays: it belongs to the device, and not to the plug."""
+    if not isinstance(options, dict):
+        return options
+    return {k: v for k, v in options.items() if k not in PLUGS or "/by-id/" in str(v)}
+
+
 def _what_changed(
     sessions: list[dict[str, Any]], robots: dict[str, str], config: Config
 ) -> list[str]:
@@ -361,9 +444,7 @@ def _what_changed(
                 found = found.get(name) if isinstance(found, dict) else None
             return found
 
-        options = get("gripper", "options")
-        if isinstance(options, dict):
-            options = {k: v for k, v in options.items() if k not in PLUGS}
+        tool = get("workspace", "tool_offset_mm")
         return {
             "the FR5": robots.get("generation") or None,  # empty: it was not known
             "the speed limit": get("motion", "max_speed_deg_s"),
@@ -371,9 +452,15 @@ def _what_changed(
             "the speed limit of the tool": get("motion", "max_tool_speed_mm_s"),
             "the driver of the gripper": get("gripper", "driver"),
             "the type of the gripper": get("gripper", "type"),
-            "the options of the gripper": options,
+            "the options of the gripper": lasting(get("gripper", "options")),
+            "the length of the tool": tool if tool and any(tool) else None,  # zero: not entered yet
             "the behaviour of the gripper input": get("inputs", "gripper", "behaviour"),
             **{f"the picture rate of {n}": get("cameras", n, "fps") for n in config.cameras},
+            **{f"the driver of camera {n}": get("cameras", n, "driver") for n in config.cameras},
+            **{
+                f"the options of camera {n}": lasting(get("cameras", n, "options"))
+                for n in config.cameras
+            },
         }
 
     before: dict[str, Any] = {}
@@ -384,8 +471,14 @@ def _what_changed(
     return [
         f"{k} was {before[k]}, and is {v} now"
         for k, v in now.items()
-        if v is not None and k in before and before[k] != v
+        if v is not None and k in before and not _same(k, before[k], v)
     ]
+
+
+def _same(name: str, before: Any, now: Any) -> bool:
+    if name == "the length of the tool":  # somebody has measured the same one again
+        return math.dist(before, now) <= SAME_TOOL_MM
+    return before == now
 
 
 def quiet_libraries() -> None:
@@ -428,6 +521,14 @@ def read_lines(path: Path) -> list[dict[str, Any]]:
             if isinstance(values := json.loads(line), dict):
                 found.append(values)
     return found
+
+
+def unreadable_lines(path: Path) -> int:
+    """How many lines `read_lines` has to leave out."""
+    if not path.is_file():
+        return 0
+    text = path.read_text(encoding="utf-8", errors="replace")
+    return sum(bool(line.strip()) for line in text.splitlines()) - len(read_lines(path))
 
 
 def append_line(path: Path, values: dict[str, Any]) -> None:

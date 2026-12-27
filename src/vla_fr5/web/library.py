@@ -20,6 +20,7 @@ class Library:
     def __init__(self, recordings: Path, results: Path) -> None:
         self.recordings, self.results = recordings, results
         self._lock = threading.Lock()
+        self._one_tick = threading.Lock()
         self._open: dict[str, tuple[float, list[Result]]] = {}
 
     def names(self) -> list[dict[str, Any]]:
@@ -96,8 +97,9 @@ class Library:
 
     def leave_out(self, name: str, number: int, out: bool) -> None:
         self._episode(name, number)
-        numbers = set(self.left_out(name)) - {number} | ({number} if out else set())
-        leave_out(folder_named(self.recordings, name), numbers)
+        with self._one_tick:  # two ticks quickly after each other must both count
+            numbers = set(self.left_out(name)) - {number} | ({number} if out else set())
+            leave_out(folder_named(self.recordings, name), numbers)
 
     # --- trials of models
 

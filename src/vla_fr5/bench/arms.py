@@ -18,6 +18,10 @@ from ..messages import explain
 NAMES = {"ur3": "UR3", "fr5": "FR5"}
 
 
+OLD_S = 0.4
+"""So much older than allowed, a picture is shown as old. Less would only make it flicker."""
+
+
 class Arms:
     """Use as a context manager. `which`: only these are connected."""
 
@@ -61,7 +65,10 @@ class Arms:
                 out["ur3"] = _lost(e)
             else:
                 bad = "" if s.ok else "is not running: a stop, or its brakes are closed"
+                if s.emergency_stop:
+                    bad = "is in emergency stop"
                 out["ur3"] = self._describe("ur3", np.degrees(s.q_rad), s.t, limit, bad)
+                out["ur3"] |= {"stop": s.emergency_stop}
         if self.follower:
             limit = self.config.safety.follower_max_age_s
             try:
@@ -72,6 +79,8 @@ class Arms:
                 bad = ""
                 if s.emergency_stop:
                     bad = "is in emergency stop"
+                elif s.safety_stop:
+                    bad = "is stopped at its safety input"
                 elif s.has_fault:
                     bad = f"reports a {'collision' if s.collision else 'fault'} "
                     bad += f"({s.fault_main}/{s.fault_sub})"
@@ -143,4 +152,7 @@ def session_live(
     }  # fmt: skip
     if source == "UR3":
         out["ur3"] = np.degrees(s["leader_rad"])
+    # Without this, an old picture would look like an FR5 that stands still.
+    if not now - s["follower_t"] < config.safety.follower_max_age_s + OLD_S:
+        out["arms"] = {"fr5": {"problem": "sends no new data", "stale": True}}
     return out

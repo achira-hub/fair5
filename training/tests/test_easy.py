@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -209,6 +210,45 @@ def test_a_model_that_learned_nothing_is_never_recommended(server, capsys, monke
     assert serve_says("pi05-cube/200", capsys) == ""  # not measured
 
 
+def test_a_checkpoint_that_was_cut_off_is_no_model(server, capsys):
+    """The training was killed while it saved. The folder has a config.json, but not all weights."""
+    server.stop_at = 200
+    vla("train", "pi05", "recordings/cube")
+    run = Path("runs/pi05-cube")
+    half = run / "checkpoints" / "000300"
+    (half / "pretrained_model").mkdir(parents=True)
+    (half / "pretrained_model" / "config.json").write_text("{}")
+    assert [c.name for c in places.checkpoints(run)] == ["000100", "000200"]
+    assert places.find_checkpoint("pi05-cube").resolve().parent.name == "000200"
+    with pytest.raises(FileNotFoundError):
+        places.find_checkpoint("pi05-cube/300")
+    for path in (half, half / "pretrained_model", half.resolve()):  # its own path helps nobody
+        with pytest.raises(FileNotFoundError, match="is not complete"):
+            places.find_checkpoint(str(path))
+    capsys.readouterr()
+    server.stop_at = 400
+    assert vla("train", "pi05", "recordings/cube") == 0
+    assert "Checkpoint 300 was not finished" in capsys.readouterr().out
+    assert [c.name for c in places.checkpoints(run)] == [f"000{n}00" for n in (1, 2, 3, 4)]
+    assert len(list((run / "checkpoints").glob("cut-off-000300-*"))) == 1
+    # The first one was cut off already, so there is none.
+    (run / "checkpoints" / "last").unlink()
+    assert places.checkpoints(run) == []
+
+
+def test_a_mark_that_came_after_the_first_start_is_not_kept_quiet(server, capsys):
+    from vla_fr5.episodes import leave_out
+
+    server.stop_at = 200
+    vla("train", "pi05", "recordings/cube")
+    assert "left out" not in capsys.readouterr().out
+    leave_out(Path("recordings/cube"), [1])
+    server.stop_at = 400
+    assert vla("train", "pi05", "recordings/cube") == 0
+    said = capsys.readouterr().out
+    assert "WARNING  on the page, somebody left out the episodes 1," in said and "--name" in said
+
+
 def test_every_checkpoint_can_be_compared(server, capsys):
     vla("train", "pi05", "recordings/cube")
     server.tested.clear()
@@ -314,11 +354,13 @@ def test_the_tunnel_command_leads_through_the_login_computer(monkeypatch):
     monkeypatch.setattr("socket.gethostname", lambda: "gpubox")
     for name in ("SLURMD_NODENAME", "SLURM_SUBMIT_HOST"):
         monkeypatch.delenv(name, raising=False)
-    ssh = "ssh -N -o ExitOnForwardFailure=yes"
-    assert serve.tunnel("tcp/127.0.0.1:7447") == f"{ssh} -L 127.0.0.1:7447:127.0.0.1:7447 me@gpubox"
+    ssh = "mkdir -p -m 700 ~/.vla-fr5 && ssh -N -o ExitOnForwardFailure=yes"
+    ssh += " -o StreamLocalBindUnlink=yes"
+    here = '-L "$HOME/.vla-fr5/model"'  # no port: everybody could take it
+    assert serve.tunnel("tcp/127.0.0.1:7447") == f"{ssh} {here}:127.0.0.1:7447 me@gpubox"
     monkeypatch.setenv("SLURMD_NODENAME", "node7")
     monkeypatch.setenv("SLURM_SUBMIT_HOST", "login1")
-    way = f"{ssh} -J me@login1 -L 127.0.0.1:7447"
+    way = f"{ssh} -J me@login1 {here}"
     assert serve.tunnel("tcp/127.0.0.1:9000") == f"{way}:127.0.0.1:9000 me@node7"
     address = serve.private_address(Path("/tmp/vla-x"))
     assert serve.tunnel(address) == f"{way}:/tmp/vla-x/model me@node7"
@@ -394,6 +436,17 @@ def test_the_script_says_what_is_wrong(script):
     assert code == 1 and "./vla setup" in said
 
 
+def test_what_builds_the_packages_has_a_fixed_version_too():
+    here = Path(__file__).parents[1]
+    listed = (here / "server" / "build.txt").read_text()
+    pins = set(re.findall(r"^([\w.-]+==[\w.]+)", listed, re.M))
+    assert listed.count("--hash=sha256:") == 2 * len(pins) >= 10
+    for file in (here / "pyproject.toml", here.parent / "pyproject.toml"):
+        settings = tomllib.loads(file.read_text())
+        assert set(settings["tool"]["uv"]["build-constraint-dependencies"]) == pins
+        assert set(settings["build-system"]["requires"]) <= pins
+
+
 def test_setup_and_download_take_only_fixed_versions(script):
     """The names of versions on the internet can lead to other files later."""
     home = script.folder
@@ -409,6 +462,7 @@ def test_setup_and_download_take_only_fixed_versions(script):
     assert code == 0, said
     did = (home / "did").read_text()
     assert "--require-hashes -r server/requirements-cu118.txt" in did and storage.is_dir()
+    assert "--build-constraints server/build.txt" in did
     code, said = script.run("setup", "cu999", VLA_STORAGE=str(storage))
     assert code == 1 and "Use cu126" in said
 

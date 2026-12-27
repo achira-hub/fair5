@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import tempfile
@@ -24,7 +25,7 @@ from .store import (
 )
 
 GRIPPER = 6
-LEFT_OUT = "left_out.json"
+LEFT_OUT, LEFT_OUT_BEFORE = "meta/vla_fr5_left_out.json", "left_out.json"
 
 
 @dataclass(frozen=True)
@@ -140,7 +141,7 @@ def load(root: Path) -> Recording:
 
 
 def report_folder(root: Path) -> Path:
-    """What people and programs say about a recording is beside it, never inside."""
+    """What programs say about a recording is beside it, never inside."""
     return root.with_name(f"{root.name}_report")
 
 
@@ -155,9 +156,12 @@ def identity(root: Path) -> str:
 
 
 def left_out(root: Path) -> list[int]:
-    """The episodes of this recording that a person left out on the page."""
-    own = report_folder(root) / LEFT_OUT
-    for file in (own, *sorted(root.parent.glob(f"*_report/{LEFT_OUT}"))):
+    """The episodes of this recording that a person left out on the page. They are noted inside it,
+    so that they come along when it is copied to the training computer."""
+    with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+        return json.loads((root / LEFT_OUT).read_text(encoding="utf-8"))["episodes"]
+    own = report_folder(root) / LEFT_OUT_BEFORE  # beside it, where they were noted before
+    for file in (own, *sorted(root.parent.glob(f"*_report/{LEFT_OUT_BEFORE}"))):
         if file.is_file():
             noted = json.loads(file.read_text(encoding="utf-8"))
             if isinstance(noted, list):  # from before the recording was noted as well
@@ -168,10 +172,9 @@ def left_out(root: Path) -> list[int]:
 
 
 def leave_out(root: Path, numbers: Iterable[int]) -> None:
-    file = report_folder(root) / LEFT_OUT
-    file.parent.mkdir(exist_ok=True)
+    file = root / LEFT_OUT
     new = file.with_suffix(".new")
-    noted = {"recording": identity(root), "episodes": sorted(numbers)}
+    noted = {"episodes": sorted(numbers)}
     new.write_text(json.dumps(noted), encoding="utf-8")
     new.replace(file)
 

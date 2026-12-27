@@ -20,7 +20,7 @@ from collections.abc import Callable, Sequence
 from datetime import datetime
 
 from . import drivers
-from .bench.history import HISTORY, History
+from .bench.history import HISTORY, PASSED, History
 from .bench.tests import ALL, BY_NAME, DAILY, FIRST_SPEED, STEP_UP
 from .config import Config, ConfigError
 
@@ -52,12 +52,33 @@ def needed(name: str) -> list[str]:
 
 def _enough(before: str, name: str, joints: Sequence[int], speed: float) -> tuple:
     """Which joints must have passed the test `before`, and at which speed."""
-    if "every_stop" in (before, name):
+    if before == "every_stop":
         return (6,), 0.0
     if before == "one_joint":  # it is the first test of a speed, so it comes in steps itself
         gentle = 0.0 if speed <= FIRST_SPEED else speed / STEP_UP
+        if name == "every_stop":
+            return (6,), gentle
         return joints if BY_NAME[name].group == "Movement" else ALL, gentle
     return BY_NAME[before].covers, speed
+
+
+def check_loose(config: Config, history: History) -> None:
+    """Raises NotTested unless the UR3 may become loose, also if the FR5 will get no command. With a
+    wrong weight it sinks, and nobody has looked yet whether the program reads the right arm."""
+    last = history.last(config)
+    for before in needed("rehearsal"):
+        title, line = BY_NAME[before].title, last.get(before)
+        if line is None:
+            raise NotTested(before, f'first pass the test "{title}".')
+        if line["status"] not in PASSED:
+            raise NotTested(before, f'the test "{title}" was not passed: {line["summary"]}')
+        if line["old"]:
+            raise NotTested(
+                before,
+                f'the settings have changed since the test "{title}", so it must be done again.',
+            )
+        if line["missing"]:
+            raise NotTested(before, f'the test "{title}" is not complete: {line["missing"]}.')
 
 
 def check_tests(
@@ -67,9 +88,11 @@ def check_tests(
     model: str | None = None,
     joints: Sequence[int] | None = None,
     speed: float | None = None,
+    slower: int = 1,
 ) -> None:
     """`model`: the trained model that will run. Its own tests must have been passed. `joints` and
-    `speed`: what will move and how fast, if it is less than the settings allow."""
+    `speed`: what will move and how fast, if it is less than the settings allow. `slower`: how many
+    times slower than in the recordings the model will run."""
     joints = config.motion.joints if joints is None else joints
     speed = config.motion.max_speed_deg_s if speed is None else speed
     last = history.last(config, model)
@@ -91,12 +114,23 @@ def check_tests(
         if line is None:
             which = " with this model" if BY_NAME[before].model else ""
             raise NotTested(before, f'first pass the test "{title}"{which}.')
-        if line["status"] not in ("ok", "warn"):
+        if line["status"] not in PASSED:
             raise NotTested(before, f'the test "{title}" was not passed: {line["summary"]}')
         if line["old"]:
             raise NotTested(
                 before,
                 f'the settings have changed since the test "{title}", so it must be done again.',
+            )
+        if before == "answers" and not line.get("slower"):
+            raise NotTested(
+                before,
+                f'nobody knows for which speed the test "{title}" was passed. Do it again.',
+            )
+        if before == "answers" and line["slower"] > slower:
+            raise NotTested(
+                before,
+                f'the test "{title}" was passed only for trials that are {line["slower"]} times '
+                "slower. The model may answer too late for this speed.",
             )
     if BY_NAME[name].covers:
         done = history.tested(name, config)
@@ -131,13 +165,16 @@ def check(
     model: str | None = None,
     joints: Sequence[int] | None = None,
     speed: float | None = None,
+    slower: int = 1,
 ) -> None:
     """Raises ConfigError unless this motion test may start with these settings."""
     if drivers.is_mock(config.follower.driver):
         return
     drivers.check_motion_lock(config, True)
     drivers.check_motion_setup(config)
-    check_tests(name, config, history, model, joints, speed)
+    if BY_NAME[name].model:
+        drivers.check_model_address(config)
+    check_tests(name, config, history, model, joints, speed, slower)
 
 
 def tested_robots() -> dict[str, str]:

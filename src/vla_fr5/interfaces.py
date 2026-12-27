@@ -30,8 +30,13 @@ class LeaderSample:
     their last stored value even when the connection has died."""
     ok: bool = True
     """False after an emergency stop, a protective stop or a read error."""
+    emergency_stop: bool = False
+    """The robot itself says that it is this kind of stop, and no other one."""
     progress_s: float = 0.0
     """How far a replayed recording has got. Always 0 for a real arm."""
+    wanted: bool = True
+    """False: nobody asks for motion now, as between two trials of a model. The FR5 then brakes, and
+    moves again only after a new press of the pedal."""
 
 
 @dataclass(frozen=True)
@@ -44,6 +49,8 @@ class FollowerSample:
     fault_main: int = 0
     fault_sub: int = 0
     emergency_stop: bool = False
+    safety_stop: bool = False
+    """A stop at the safety inputs of the robot, for example from a door or a light curtain."""
     collision: bool = False
     queue_len: int = 0
     """Commands accepted by the robot but not yet carried out."""
@@ -55,7 +62,10 @@ class FollowerSample:
 
     @property
     def has_fault(self) -> bool:
-        return bool(self.fault_main or self.fault_sub or self.emergency_stop or self.collision)
+        return bool(
+            self.fault_main or self.fault_sub
+            or self.emergency_stop or self.safety_stop or self.collision
+        )  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -101,6 +111,10 @@ class Leader(Device):
         """Told in every cycle whether the FR5 follows. Only a recording needs to know: it must wait
         while the FR5 does."""
         return
+
+    def payload_kg(self) -> float | None:
+        """The weight that the arm itself expects on its flange, or None if it does not say."""
+        return None
 
 
 class Freedrive(Device):
@@ -200,6 +214,8 @@ class Button(Device):
         call just to make the age look good: an unplugged pedal would stay pressed for ever.
       * `t` comes from `time.monotonic()`. A time from `time.time()` or from the event of an input
         device lies in the future, and the session then ends with an error.
+      * `pressed` is `True` or `False`, and never a text or a number from the device: "0" would
+        count as true. Everything else ends the session with an error.
       * Raise DriverError if the device is gone.
       * Only a pedal with a cable. When a pedal by radio dies while it is pressed, the computer
         keeps "pressed" for ever, and answers every question with it. Best is a pedal whose contact

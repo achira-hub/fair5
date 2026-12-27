@@ -48,18 +48,51 @@ def find_checkpoint(name: str) -> Path:
             place,
         ):
             if (folder / "config.json").is_file():
+                _whole(folder)
                 return folder
     raise FileNotFoundError(f"there is no trained model '{name}'. {_known()}")
 
 
+def _whole(model: Path) -> None:
+    """Somebody may give the path of any folder, also of one that was still being written."""
+    folder = model.resolve()
+    folder = folder.parent if folder.name == "pretrained_model" else folder
+    if folder.parent.name == "checkpoints" and folder in cut_off(folder.parent.parent):
+        raise FileNotFoundError(
+            f"{folder} is not complete: the training was stopped while it was written, or its link "
+            "`last` is missing. Use an older checkpoint, or copy the whole folder of the run again"
+        )
+
+
 def checkpoints(run: Path) -> list[Path]:
     """All complete checkpoints of a run, the oldest first."""
-    found = [
+    end = _last_step(run)
+    return [
         c
-        for c in (run / "checkpoints").glob("*")
-        if c.name.isdigit() and (c / "pretrained_model" / "config.json").is_file()
+        for c in _saved(run)
+        if int(c.name) <= end and (c / "pretrained_model" / "config.json").is_file()
     ]
-    return sorted(found, key=lambda c: int(c.name))
+
+
+def cut_off(run: Path) -> list[Path]:
+    """Checkpoints that were still being written when the training was killed."""
+    end = _last_step(run)
+    return [c for c in _saved(run) if int(c.name) > end]
+
+
+def _saved(run: Path) -> list[Path]:
+    folders = [c for c in (run / "checkpoints").glob("*") if c.name.isdigit()]
+    return sorted(folders, key=lambda c: int(c.name))
+
+
+def _last_step(run: Path) -> float:
+    """LeRobot moves the link `last` when a checkpoint is complete, and never before. A newer folder
+    can look like a model, and is only half of one."""
+    last = run / "checkpoints" / "last"
+    if last.is_symlink():
+        name = last.resolve().name
+        return int(name) if name.isdigit() else -1
+    return float("inf") if last.is_dir() else -1  # a copy of the run may hold a folder instead
 
 
 def all_runs() -> list[str]:

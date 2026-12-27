@@ -139,7 +139,8 @@ def main() -> None:
     from lerobot.remote_inference.server import PolicyServer, SessionWorker
     from lerobot.transport.zenoh import ZenohConfig, ZenohTransport
 
-    port, options = int(sys.argv[1]), json.loads(sys.argv[2])
+    where, options = sys.argv[1], json.loads(sys.argv[2])
+    where = f"tcp/127.0.0.1:{where}" if where.isdigit() else where
     student = Student(**options)
     worker = SessionWorker(
         student,  # type: ignore[arg-type]
@@ -148,7 +149,7 @@ def main() -> None:
         semantics=student.units,
         action_deadline_s=5,
     )
-    transport = ZenohTransport(ZenohConfig(listen_endpoints=[f"tcp/127.0.0.1:{port}"]))
+    transport = ZenohTransport(ZenohConfig(listen_endpoints=[where]))
     announce = transport.declare_token
 
     def and_tell(key):

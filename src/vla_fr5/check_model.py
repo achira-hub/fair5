@@ -86,9 +86,11 @@ def run_check_model(
     show: Callable[[str], None] = print,
     seen: Callable[[Episode, int, Array, float], None] = lambda *_: None,
     known: Callable[[str], None] = lambda model: None,
+    slower: int = 1,
 ) -> bool:
     """`seen` gets every answer: the episode, the step, the answer and its delay. `known` gets the
-    identity of the model."""
+    identity of the model. `slower`: as fast as this it will run later. Its predictions then last
+    longer, and its answers may take longer."""
     recording = load(folder)
     if unknown := set(only) - {e.number for e in recording.episodes}:
         raise ConfigError(f"there is no episode {min(unknown)} in {folder}")
@@ -114,7 +116,7 @@ def run_check_model(
             found = _check_episode(config, model, episode, per_episode, seen)
             results += found
             show(f"Episode {episode.number}: {_describe(found)}  {episode.task}")
-        good, text = judge(results, model.horizon_s)
+        good, text = judge(results, model.horizon_s, slower)
     finally:
         model.close()
     show(text)
@@ -165,11 +167,13 @@ def _describe(results: list[Comparison]) -> str:
     return f"joints {joint:5.2f} deg off (standing still: {still:5.2f}), gripper right: {gripper}"
 
 
-def judge(results: list[Comparison], horizon_s: float) -> tuple[bool, str]:
+def judge(results: list[Comparison], horizon_s: float, slower: int = 1) -> tuple[bool, str]:
     delays = [r.delay_s for r in results]
+    horizon_s *= slower
+    at = f" at {slower} times slower" if slower > 1 else ""
     lines = [
         f"\nAll {len(results)} moments: {_describe(results)}",
-        f"Delay: {describe_delay(delays)}. One prediction reaches {horizon_s:.2f} s ahead.",
+        f"Delay: {describe_delay(delays)}. One prediction reaches {horizon_s:.2f} s ahead{at}.",
     ]
     good = True
     # The next prediction is asked for when one arrives, at the latest. So the rest of it must last
@@ -178,7 +182,8 @@ def judge(results: list[Comparison], horizon_s: float) -> tuple[bool, str]:
         good = False
         lines.append(
             "TOO SLOW: the FR5 would often wait for the model. Use a faster GPU or network, set "
-            "model.options.jpeg_quality to 90, or run with --slower."
+            "model.options.jpeg_quality to 90, or do this check and the trials more slowly "
+            "(--slower)."
         )
     if np.mean([r.joint_deg for r in results]) >= np.mean([r.still_deg for r in results]):
         good = False

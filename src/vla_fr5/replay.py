@@ -71,7 +71,7 @@ class ReplayLeader(Leader):
         if self._following:
             self._progress_s = min(self._progress_s + passed * self._speed, float(self._times[-1]))
         q = at(self._times, self._q_deg, self._progress_s)
-        return LeaderSample(np.radians(q), now, True, self._progress_s)
+        return LeaderSample(np.radians(q), now, True, progress_s=self._progress_s)
 
 
 def at(times: Array, rows: Array, t: float) -> Array:

@@ -269,6 +269,8 @@ class TeleopSession:
                 return f"{worker.name}: {worker.error}"
         if (hangs := self.gripper.hangs_s(time.monotonic())) > SILENT_GRIPPER_S:
             return f"the gripper has not answered for {hangs:.0f} s"
+        if error := self.control.error():  # it may still be cleaning up
+            return f"the control process ended\n{error}"
         if not self.control.alive:
             return f"the control process ended\n{self.control.error() or ''}"
         snapshot = self.control.snapshot()

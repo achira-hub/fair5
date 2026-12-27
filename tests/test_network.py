@@ -52,6 +52,7 @@ def test_without_robots_every_command_ends_soon_and_says_why(capfd, monkeypatch,
     pytest.importorskip("rtde_receive")
     monkeypatch.setattr(signal, "signal", lambda *_: None)
     monkeypatch.setattr("vla_fr5.gate.hold_the_ur3", lambda *_: None)
+    monkeypatch.setattr("vla_fr5.gate.check_loose", lambda *_: None)  # as if all was tested
     began = time.monotonic()
     assert cli.main([*command, *NOBODY]) == 1
     assert time.monotonic() - began < 12

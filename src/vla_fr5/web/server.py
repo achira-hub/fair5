@@ -2,7 +2,9 @@
 
 It uses only Python's own web server, and listens only on this computer. Every request needs a key
 that is part of the address shown in the terminal, so that no other user of this computer and no
-other web page can press a button here.
+other web page can press a button here. The browser keeps that key as a cookie, and it sends cookies
+to every port of this computer. So a button needs a second key as well, which only pages of this
+very address can read.
 
 The page is never what stops the FR5. That is the pedal, and above all the emergency stop. But if
 the page is closed or frozen, a test that moves the FR5 or makes the UR3 loose ends by itself.
@@ -10,11 +12,13 @@ the page is closed or frozen, a test that moves the FR5 or makes the UR3 loose e
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import mimetypes
 import secrets
 import shutil
+import socket
 import tempfile
 import threading
 import time
@@ -35,10 +39,10 @@ from ..bench.history import HISTORY, History
 from ..bench.setup import Bench
 from ..bench.talk import Verdict, plain
 from ..config import CALIBRATION, LOCAL, PROJECT_ROOT, Config, ConfigError, load_config
-from ..gate import PAGE, NotTested, check_tests
+from ..gate import PAGE, NotTested, check_loose, check_tests
 from ..practice import NAMES, new_panel, with_practice
 from . import settings
-from .jobs import EXPECTED, Job
+from .jobs import EXPECTED, Job, part_of
 from .library import Library
 
 STATIC = Path(__file__).parent / "static"
@@ -51,6 +55,9 @@ stopped. An open page gives one at least every second."""
 LONGEST_REQUEST = 1_000_000
 STRANGER_S = 10.0
 """So long a connection may be silent that has not shown the key yet."""
+STRANGERS = 64
+"""So many connections may wait without the key. For one more, the oldest has to go. Otherwise other
+users could fill the page up, and nobody could press Stop."""
 ONCE_S = 30.0
 """The key that starts the browser must be used within this time."""
 
@@ -92,6 +99,8 @@ class Page:
         self._lock = threading.RLock()
         self._closing = threading.Event()
         self._saved: Job | None = None
+        self._trouble = ""
+        """A result could not be written. The page has to say so."""
         threading.Thread(target=self._look_after, daemon=True).start()
 
     def config(self) -> Config:
@@ -121,6 +130,8 @@ class Page:
                 f"{damaged} lines in {self.history.path.name} cannot be read, probably because the "
                 "computer was switched off while it wrote. These results count as nothing."
             )
+        if self._trouble:
+            out["note"] = f"{self._trouble} {out.get('note', '')}".strip()
         lock = ""
         try:
             drivers.check_motion_lock(config, not self.practice)
@@ -164,6 +175,9 @@ class Page:
             if test.moves:
                 check_tests(test.name, config, self.history, None, joints, speed)
                 return None
+            if test.loose and not self.practice:
+                check_loose(config, self.history)
+                return None
             last = self.history.last(config)
             for name in test.needs:
                 line = last.get(name)
@@ -206,7 +220,19 @@ class Page:
         if not self.practice and drivers.is_mock(config.inputs.hold.driver):
             bench.params["screen_pedal"] = str(self.panel.path)
         self.panel["pedal"] = 0.0
-        self.job = Job(test.name, bench)
+        joints, _ = tests.asked(test, config, bench.params)
+        try:
+            run = self.history.begin(test.name, config, joints, part_of(test.name, bench.params))
+        except OSError as e:
+            raise ConfigError(
+                f"the test was not started, because its result could not be kept: {e}. Look at "
+                f"{self.history.path}"
+            ) from None
+        try:
+            self.job = Job(test.name, bench, run)
+        except BaseException:
+            self.history.current = ""
+            raise
 
     def set_panel(self, values: dict[str, Any], tab: str = "") -> None:
         """Practice arms, and the pedal on the screen."""
@@ -276,7 +302,7 @@ class Page:
             self._write_down(job, job.verdict)
 
     def _write_down(self, job: Job, v: dict[str, Any]) -> None:
-        wanted = ("model", "tested", "part", "hardware", "tried")
+        wanted = ("model", "tested", "part", "hardware", "tried", "slower")
         kept = {k: v["data"][k] for k in wanted if k in v["data"]}
         try:
             verdict = Verdict(v["status"], v["summary"], kept)
@@ -284,10 +310,18 @@ class Page:
             if job.name == "calibration":  # it has just changed what it tested
                 tested = replace(tested, mapping=self.config().mapping)
             joints, _ = tests.asked(tests.BY_NAME[job.name], tested, job.params)
-            self.history.add(job.name, tested, verdict, job.results, joints)
-        except Exception:
-            # The result does not count then, so nothing moves because of it.
+            self.history.add(job.name, tested, verdict, job.results, joints, job.run)
+            self._trouble = ""
+        except Exception as e:
+            # The line from its start stays alone then, and counts as failed.
             logging.exception("this result could not be kept")
+            title = tests.BY_NAME[job.name].title
+            self._trouble = (
+                f'THE RESULT OF "{title}" COULD NOT BE KEPT ({e}). It counts as failed, whatever '
+                "it was. Repair that, then do the test again."
+            )
+        finally:
+            self.history.current = ""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -325,8 +359,15 @@ class Handler(BaseHTTPRequestHandler):
         if given is None or not same(given.value, key):
             return False
         self._shown = key
+        self._door.known(self.connection)
         self.connection.settimeout(None)
         return True
+
+    def _may_press(self) -> bool:
+        """Stop needs no second key: it can do no harm, and must always work."""
+        return urlsplit(self.path).path == "/api/stop" or same(
+            self.headers.get("X-Key", ""), self._door.press_key
+        )
 
     def _refuse(self) -> None:
         self.close_connection = True
@@ -341,11 +382,13 @@ class Handler(BaseHTTPRequestHandler):
         port = self._port()
         if not self._meant_for_this_page():
             return self._refuse()
-        if url.path == "/" and (key := self._door.opens(query.get("key", ""))):
+        if url.path == "/" and (keys := self._door.opens(query.get("key", ""))):
+            key, press_key = keys
             self.send_response(303)
             cookie = f"vla_fr5_{port}={key}; HttpOnly; SameSite=Strict; Path=/"
             self.send_header("Set-Cookie", cookie)
-            self.send_header("Location", "/")
+            # Behind the #, so that the browser sends it nowhere. The page keeps it for itself.
+            self.send_header("Location", f"/#key={press_key}")
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -377,7 +420,7 @@ class Handler(BaseHTTPRequestHandler):
             case "/api/settings":
                 return self._answer(lambda: settings.read(page.config(), page.settings_file))
             case "/api/history":
-                return self._answer(lambda: page.history.lines()[-200:])
+                return self._answer(lambda: page.history.finished()[-200:])
         file = STATIC / ("index.html" if url.path == "/" else url.path.removeprefix("/"))
         if file.resolve().parent != STATIC.resolve() or not file.is_file():
             return self._send(404, b"not found", "text/plain")
@@ -391,7 +434,8 @@ class Handler(BaseHTTPRequestHandler):
         length = self.headers.get("Content-Length", "0")
         kind = self.headers.get("Content-Type", "")
         if (
-            not self._allowed() or origin not in good or not kind.startswith("application/json")
+            not self._allowed() or not self._may_press()
+            or origin not in good or not kind.startswith("application/json")
             or "Transfer-Encoding" in self.headers  # then the length means nothing
             or not (length.isascii() and length.isdigit() and int(length) <= LONGEST_REQUEST)
         ):  # fmt: skip
@@ -399,7 +443,7 @@ class Handler(BaseHTTPRequestHandler):
         self.connection.settimeout(STRANGER_S)
         body = self.rfile.read(int(length))
         self.connection.settimeout(None)
-        if not same(self._shown, self._door.key):
+        if not same(self._shown, self._door.key) or not self._may_press():
             return self._refuse()  # the key has changed while somebody held the rest back
 
         def act() -> dict[str, Any]:
@@ -564,6 +608,9 @@ class Server(ThreadingHTTPServer):
         self, page: Page, port: int, warn: Callable[[str], object] = lambda text: None
     ) -> None:
         self.page, self.key = page, secrets.token_urlsafe(16)
+        self.press_key = secrets.token_urlsafe(16)
+        self._strangers: dict[socket.socket, float] = {}
+        self._at_the_door = threading.Lock()
         self._once, self._warn = secrets.token_urlsafe(16), warn
         self._made = time.monotonic()
         self._used: float | None = None
@@ -580,21 +627,55 @@ class Server(ThreadingHTTPServer):
         so this one opens the page only a single time, and only at the beginning."""
         return f"http://127.0.0.1:{self.server_address[1]}/?key={self._once}"
 
-    def opens(self, key: str) -> str | None:
-        """The key for the cookie, or None. It is the one that was right at the moment of this
-        decision. Whoever asked for it later could get the new one, which is not for them."""
+    # --- connections that have not shown the key
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        with self._at_the_door:
+            self._strangers[request] = time.monotonic()
+            crowd = list(self._strangers)[: max(0, len(self._strangers) - STRANGERS)]
+        self._send_away(crowd)
+        super().process_request(request, client_address)
+
+    def service_actions(self) -> None:
+        """Twice a second. A limit for one read is not enough: a letter now and then would keep a
+        connection open for ever."""
+        end = time.monotonic() - STRANGER_S
+        with self._at_the_door:
+            late = [s for s, began in self._strangers.items() if began < end]
+        self._send_away(late)
+
+    def known(self, connection: Any) -> None:
+        with self._at_the_door:
+            self._strangers.pop(connection, None)
+
+    def _send_away(self, connections: list[socket.socket]) -> None:
+        for connection in connections:
+            self.known(connection)
+            with contextlib.suppress(OSError):  # its own thread closes it then
+                connection.shutdown(socket.SHUT_RDWR)
+
+    def shutdown_request(self, request: Any) -> None:
+        self.known(request)
+        super().shutdown_request(request)
+
+    # --- the key
+
+    def opens(self, key: str) -> tuple[str, str] | None:
+        """The keys for the cookie and for the buttons, or None. They are those that were right at
+        the moment of this decision. Whoever asked for them later could get the new ones, which are
+        not for them."""
         with self._one_at_a_time:
             if not same(key, self._once):
-                return self.key if same(key, self.key) else None
+                return (self.key, self.press_key) if same(key, self.key) else None
             now = time.monotonic()
             if self._used is None and now - self._made < ONCE_S:
                 self._used = now
-                return self.key
+                return self.key, self.press_key
             if self._used is not None and now - self._used < ONCE_S:
                 # The browser of this person and somebody else: one of them was faster. Nobody knows
                 # which one, so the page is closed for both.
                 self._used = float("-inf")
-                self.key = secrets.token_urlsafe(16)
+                self.key, self.press_key = secrets.token_urlsafe(16), secrets.token_urlsafe(16)
                 self._warn(
                     "SOMEBODY ELSE ON THIS COMPUTER TRIED TO OPEN THIS PAGE. Nobody can use it any "
                     f"more. Open this new address, and tell nobody:\n\n  {self.address}\n"

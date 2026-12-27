@@ -18,6 +18,7 @@ _TEXT = {
     "more slowly.",
     Reason.TOOL_SPEED: "The tool would have moved too fast. Move more slowly.",
     Reason.WORKSPACE: "The tool reached the edge of the workspace.",
+    Reason.NOT_WANTED: "Nothing asks for motion now, so the pedal does nothing.",
     Reason.MISALIGNED: "The arms are not lined up.",
     Reason.TARGET_OUTSIDE: "The UR3 pose is outside the FR5 joint limits.",
     Reason.FOLLOWER_OUTSIDE: "The FR5 is outside its allowed joint range. Move it back with its "
@@ -38,6 +39,8 @@ _TEXT = {
     Reason.FOLLOWER_FAULT: "The FR5 reported a fault, a collision or an emergency stop.",
     Reason.FOLLOWER_ERROR: "A call to the FR5 failed.",
     Reason.TRACKING: "The FR5 is not where it was told to be. It may be blocked.",
+    Reason.TOOL_OUTSIDE: "The tool is outside the workspace, although every command was inside. Is "
+    "the FR5 pushed, or too heavily loaded? Move it back with its own pendant.",
     Reason.QUEUE: "Commands are piling up inside the FR5.",
     Reason.INTERNAL: "The final safety check rejected a command. This is a bug: please report it.",
 }
@@ -57,6 +60,7 @@ _MODEL = {
     Reason.TARGET_OUTSIDE: "The FR5 stands outside its joint limits.",
     Reason.LEADER_STALE: "This program gave no fresh target to the control loop.",
     Reason.LEADER_FAULT: "The model or its connection failed.",
+    Reason.NOT_WANTED: "No trial is running, so the pedal does nothing. Start the trial first.",
 }
 _INSTEAD: dict[str, dict[Reason, str]] = {"UR3": {}, "recording": _RECORDING, "model": _MODEL}
 
@@ -64,7 +68,7 @@ _INSTEAD: dict[str, dict[Reason, str]] = {"UR3": {}, "recording": _RECORDING, "m
 STILL_LOOSE = "The UR3 is still loose. Hold it until the program ends."
 _FAULTS_OF_THE_FR5 = (
     Reason.DEADLINE, Reason.FOLLOWER_STALE, Reason.FOLLOWER_FAULT, Reason.FOLLOWER_ERROR,
-    Reason.TRACKING, Reason.QUEUE, Reason.INTERNAL, Reason.SLEPT,
+    Reason.TRACKING, Reason.QUEUE, Reason.INTERNAL, Reason.SLEPT, Reason.TOOL_OUTSIDE,
 )  # fmt: skip
 
 

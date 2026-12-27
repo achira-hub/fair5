@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import platform
+import secrets
 from collections.abc import Iterator, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -13,7 +14,7 @@ from typing import Any
 from ..config import PROJECT_ROOT, Config, check_only_ours
 from ..store import append_line, read_lines
 from .talk import Verdict, plain
-from .tests import BY_NAME, TESTS, Test
+from .tests import BY_NAME, DAILY, TESTS, Test
 
 HISTORY = PROJECT_ROOT / "config" / "hardware_tests.jsonl"
 PASSED = ("ok", "warn")
@@ -58,7 +59,24 @@ def this_computer() -> str:
 class History:
     def __init__(self, path: Path = HISTORY) -> None:
         self.path = path
+        self.current = ""
+        """The run that is going on now. It counts neither way yet."""
         self._read: tuple[tuple[int, int], list[dict[str, Any]]] | None = None
+
+    def begin(self, name: str, config: Config, joints: Sequence[int] = (), part: str = "") -> str:
+        """Written before a test starts, and counts as failed until its result follows. So a result
+        that is lost can never leave an older, better one standing: whether the program was ended,
+        the test was killed, the disk is full or the power failed."""
+        run = secrets.token_hex(8)
+        line = {
+            "time": _now(), "test": name, "status": "fail", "results": [], "run": run, "open": True,
+            "summary": "It was started, but its result never arrived. Do it again.",
+            "settings": settings_of(BY_NAME[name], config), "computer": this_computer(),
+            "joints": list(joints), "tested": {}, "part": part, "model": None, "hardware": None,
+        }  # fmt: skip
+        append_line(self.path, line)
+        self.current = run
+        return run
 
     def add(
         self,
@@ -67,6 +85,7 @@ class History:
         verdict: Verdict,
         results: list[dict],
         joints: Sequence[int] = (),
+        run: str = "",
     ) -> None:
         """A test that was not finished counts as nothing, but its lines are kept. `joints` were
         meant to move. If the test failed, none of them counts as tested any more.
@@ -80,6 +99,7 @@ class History:
             "computer": this_computer(), "joints": list(joints),
             "tested": verdict.data.get("tested") or {}, "part": verdict.data.get("part") or "",
             "model": verdict.data.get("model"), "hardware": verdict.data.get("hardware"),
+            "run": run, "slower": verdict.data.get("slower"),
         }  # fmt: skip
         append_line(self.path, plain(line))
 
@@ -118,9 +138,38 @@ class History:
         text = self.path.read_text(encoding="utf-8", errors="replace") if found else ""
         return sum(bool(line.strip()) for line in text.splitlines()) - len(self.lines())
 
+    def finished(self) -> list[dict[str, Any]]:
+        """Every result, and every test that was started and has none."""
+        return [line for _, line in self._finished(self.lines())]
+
+    def _finished(self, lines: list[dict[str, Any]]) -> list[tuple[int, dict[str, Any]]]:
+        done = {line["run"] for line in lines if line.get("run") and not line.get("open")}
+        done.add(self.current)
+        return [
+            (i, line) for i, line in enumerate(lines)
+            if not (line.get("open") and line.get("run") in done)
+        ]  # fmt: skip
+
+    def _in_order(self) -> list[dict[str, Any]]:
+        """A good result counts from when its test began, and a bad one from when it came. So if two
+        runs of one test overlap, the older one never overrules what the newer one has found."""
+        lines = self.lines()
+        began = {line["run"]: i for i, line in enumerate(lines) if line.get("open")}
+        placed = []
+        for here, line in self._finished(lines):
+            at, first = here, began.get(line.get("run") or "", here)
+            if any(x.get("test") == line.get("test") for x in lines[first + 1 : here]):
+                if line.get("status") == "fail":  # what was good in it is too old
+                    bad = [r for r in line.get("results", []) if r["status"] == "fail"]
+                    line = {**line, "results": bad}
+                else:
+                    at = first
+            placed.append((at, line))
+        return [line for _, line in sorted(placed, key=lambda x: x[0])]
+
     def _usable(self) -> Iterator[tuple[Test, dict[str, Any]]]:
         """Lines of tests that still exist, with the hardware and the computer in use now."""
-        lines = self.lines()
+        lines = self._in_order()
         changed = [i for i, line in enumerate(lines) if line.get("test") == EXCHANGED]
         here = this_computer()
         for line in lines[changed[-1] + 1 if changed else 0 :]:
@@ -137,6 +186,11 @@ class History:
         for test, line in self._usable():
             if not line["time"].startswith(day):
                 continue
+            if line.get("open"):  # nobody knows which part of it went wrong
+                good -= {*DAILY} if test.name == "stops" else {test.name}
+                continue
+            if test.name == "stops" and line["status"] == "fail":  # it ended before these
+                good -= {*DAILY} - {r["name"] for r in line["results"]}
             if line["settings"] != now.of(test):  # what went wrong counts with every setting
                 good -= {r["name"] for r in line["results"] if r["status"] == "fail"}
                 if line["status"] == "fail":
@@ -160,7 +214,8 @@ class History:
         for test, line in self._usable():
             if line["status"] == "skip" or line.get("part"):
                 continue
-            if model is not None and test.model and line.get("model") != model:
+            other = line.get("model") != model and not line.get("open")
+            if model is not None and test.model and other:
                 continue
             found[test.name] = {**line, "old": line["settings"] != now.of(test)}
         for name, line in found.items():

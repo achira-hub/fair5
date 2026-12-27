@@ -14,6 +14,6 @@ mkdir -p "$VLA_STORAGE"
 uv venv --python 3.12 --allow-existing .venv
 # Exactly the versions of the list. A file with another checksum is refused.
 uv pip install --torch-backend "$build" --require-hashes -r "$versions"
-uv pip install --no-deps -e .
+uv pip install --no-deps --build-constraints server/build.txt -e .
 .venv/bin/python -c "import torch; print('PyTorch', torch.__version__, '| CUDA build', torch.version.cuda)"
 echo "Installed. Next: ./vla download"

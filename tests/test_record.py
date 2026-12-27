@@ -1,6 +1,9 @@
 """The whole `record` command: control process, cameras, gripper and dataset, with stand-ins."""
 
 import json
+import os
+import pty
+import sys
 import time
 from dataclasses import replace
 
@@ -11,8 +14,8 @@ from operator_keys import Operator, Terminal
 
 from vla_fr5.config import Config, ConfigError, load_config
 from vla_fr5.drivers import with_mocks
-from vla_fr5.record import check_setup, run_record
-from vla_fr5.recorder import NO, QUIT, START_STOP, YES
+from vla_fr5.record import Keyboard, check_setup, run_record
+from vla_fr5.recorder import DISCARD, NO, QUIT, START_STOP, YES
 from vla_fr5.validate import run_validate
 
 pytest.importorskip("lerobot.datasets.lerobot_dataset")
@@ -183,5 +186,42 @@ def test_in_a_real_terminal_keys_need_no_enter_and_ctrl_c_ends_cleanly(tmp_path)
         terminal.wait_for("Discarded")
         terminal.type("\x03")
         terminal.wait_for("Stopping.")
-        assert terminal.program.wait(timeout=20) == 0
+        assert terminal.ends() == 0
         assert terminal.waits_for_enter()
+
+
+# --- keys
+
+
+@pytest.fixture
+def keys(monkeypatch):
+    """What the program sees when these bytes come from the terminal."""
+    here, there = pty.openpty()
+    with os.fdopen(there) as terminal, monkeypatch.context() as m:
+        m.setattr(sys, "stdin", terminal)
+        with Keyboard() as keyboard:
+
+            def press(data: bytes):
+                os.write(here, data)
+                time.sleep(0.02)
+                return keyboard()
+
+            yield press
+    os.close(here)
+
+
+def test_a_special_key_does_nothing(keys):
+    """The last letter of "left" is D, which throws an episode away. That of F2 is Q."""
+    for data in (b"\x1b[D", b"\x1b[C", b"\x1b[1;5D", b"\x1bOD", b"\x1bOQ", b"\x1b[12~", b"\x1b[[B",
+                 b"\x1b[3~", b"\x1bd"):  # fmt: skip
+        assert keys(data) is None, data
+    assert keys(b"d") == DISCARD and keys(b"q") == QUIT and keys(b" ") == START_STOP
+    assert keys(b"\x1b[Dy") == YES  # a real key right after it
+
+
+def test_a_special_key_that_arrives_in_pieces_does_nothing(keys):
+    assert keys(b"\x1b[") is None and keys(b"D") is None
+    assert keys(b"\x1b") is None and keys(b"OQ") is None
+    assert keys(b"\x1b") is None  # the key Esc by itself
+    time.sleep(0.15)
+    assert keys(b"n") == NO

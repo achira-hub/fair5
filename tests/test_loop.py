@@ -70,6 +70,27 @@ def test_commands_are_sent_every_8_ms(bench):
     np.testing.assert_allclose(np.diff(times), 0.008, atol=1e-9)
 
 
+def test_the_second_command_comes_in_time(bench, monkeypatch):
+    """The FR5 counts from the first one. Writing it down may take a moment, and then the second one
+    came late, and the FR5 jerked."""
+    send, times = bench.robot.servo_send, []
+
+    def slowly_after_the_first(q):
+        times.append(bench.now)
+        send(q)
+
+    monkeypatch.setattr(bench.robot, "servo_send", slowly_after_the_first)
+    report = bench.loop._report
+
+    def slow_report(*args):
+        report(*args)
+        bench.now += 0.004 * (len(times) == 1)
+
+    monkeypatch.setattr(bench.loop, "_report", slow_report)
+    bench.run()
+    assert len(times) > 3 and times[1] - times[0] == pytest.approx(0.008, abs=1e-6)
+
+
 def test_dry_run_never_reaches_the_robot(config):
     bench = Bench(config, dry_run=True)
     start = bench.robot.q_deg.copy()
@@ -311,6 +332,49 @@ def test_something_happens_while_the_fr5_enters_servo_mode(bench, monkeypatch, c
     first = next(s for s in bench.snapshots if s["state"] is State.FAULT)
     assert first["reason"] is reason
     assert bench.robot.calls[1:4] == ["servo_start", "stop", "servo_end"]
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        (lambda b: setattr(b.loop, "_read_hold", lambda _: False), Reason.RELEASED),
+        (lambda b: setattr(b, "end_at", 0), Reason.SHUTDOWN),
+        (lambda b: setattr(b.leader, "wanted", False), Reason.NOT_WANTED),
+    ],
+)
+def test_nobody_wants_to_move_any_more_when_servo_mode_is_ready(bench, monkeypatch, change, reason):
+    """The foot may leave the pedal while the FR5 takes its time. The arm has sagged a little, so
+    even the first position, where it stood before, would move it."""
+    start, read = bench.robot.servo_start, bench.leader.read
+    bench.leader.wanted, bench.end_at = True, 60
+    monkeypatch.setattr(bench.leader, "read", lambda: replace(read(), wanted=bench.leader.wanted))
+
+    def slow_start(period_s):
+        start(period_s)
+        bench.now += 0.3
+        bench.robot.q_deg = bench.robot.q_deg + [0, 0.4, 0, 0, 0, 0]
+        bench.robot._goal = bench.robot.q_deg.copy()
+        change(bench)
+
+    monkeypatch.setattr(bench.robot, "servo_start", slow_start)
+    assert sent_after_start(bench, monkeypatch) == []
+    assert bench.robot.calls == ["connect", "servo_start", "servo_end"]
+    last = bench.snapshots[-1]
+    assert last["state"] is State.IDLE and last["reason"] is reason  # no fault: it may try again
+
+
+def test_what_the_fr5_follows_is_lost_while_it_enters_servo_mode(bench, monkeypatch):
+    start = bench.robot.servo_start
+
+    def slow_start(period_s):
+        start(period_s)
+        bench.leader.read()
+        bench.leader.frozen = True
+        bench.now += 0.3
+
+    monkeypatch.setattr(bench.robot, "servo_start", slow_start)
+    assert sent_after_start(bench, monkeypatch) == []
+    assert bench.snapshots[-1]["reason"] is Reason.LEADER_STALE
 
 
 def sent_after_start(bench, monkeypatch) -> list:

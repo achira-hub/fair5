@@ -123,6 +123,21 @@ def make_cameras(config: Config) -> dict[str, Camera]:
     }  # fmt: skip
 
 
+SAME_WEIGHT_KG = 0.1
+
+
+def weight_problem(own: float | None, ours: float | None) -> str:
+    """Why the UR3 must not become loose with these two weights: `own` is what it expects itself,
+    and `ours` is in the settings. Nothing if they agree, or if one of them is not known."""
+    if own is None or ours is None or abs(own - ours) <= SAME_WEIGHT_KG:
+        return ""
+    return (  # also if it is no number
+        f"the UR3 itself says {own:g} kg, but leader.payload_kg is {ours:g} kg. One of them is "
+        "wrong, and the UR3 would sink or rise when it becomes loose. Weigh what is mounted on it, "
+        "and enter the same weight in both places"
+    )
+
+
 def is_real_fr5(driver: str) -> bool:
     return _BUILT_IN[Follower].get(driver, driver) == _BUILT_IN[Follower]["fr5_fairino"]
 
@@ -161,6 +176,17 @@ def check_motion_setup(config: Config) -> None:
             "workspace.tool_offset_mm is still zero, so the program would protect only the flange "
             "and not the tool. Enter how far the tip of the tool is from the flange. Only if "
             "nothing at all is mounted there, confirm that with workspace.no_tool: true."
+        )
+
+
+def check_model_address(config: Config) -> None:
+    """LeRobot's connection does not check who answers. At an address that others can use too, each
+    of them could move a real FR5. Only the file in your own folder is safe from that."""
+    if config.model.driver == "lerobot" and config.model.address != "private":
+        raise ConfigError(
+            f"model.address is {config.model.address}. With a real FR5 it must be `private`, "
+            "because nobody can check who answers at any other address, and that decides where the "
+            "FR5 moves. Use the ssh command that `./vla serve` shows"
         )
 
 

@@ -41,6 +41,15 @@ SURE = 0.08
 """Below this, two pictures have too little in common to say how far they are apart."""
 
 
+ALL = (1, 2, 3, 4, 5, 6)
+
+
+def joints_of(choice: int) -> tuple[int, ...]:
+    """What a choice from the page means, for the permission, the movement and the history alike.
+    0 is all of them, also when `motion.joints` lets only some of them follow outside the tests."""
+    return (choice,) if choice else ALL
+
+
 @dataclass
 class Bench:
     """What every test gets."""

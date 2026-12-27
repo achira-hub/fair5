@@ -12,13 +12,23 @@ import numpy as np
 import pytest
 from made_up_person import Person, bench, hold, put
 
-from vla_fr5.bench import calibration, motion, safety, setup, tests
+from vla_fr5.bench import calibration, data, motion, safety, setup, tests
+from vla_fr5.bench.arms import session_live
 from vla_fr5.bench.history import History
 from vla_fr5.bench.paths import back_and_forth, travel_s
+from vla_fr5.bench.talk import Stopped
 from vla_fr5.config import ConfigError, load_config
 from vla_fr5.practice import Panel, with_screen_pedal
 from vla_fr5.replay import ReplayError
+from vla_fr5.session import TeleopSession
 from vla_fr5.web.jobs import attempt
+
+
+def until(look, longest_s=10):
+    end = time.monotonic() + longest_s
+    while not look():
+        assert time.monotonic() < end
+        time.sleep(0.02)
 
 
 def test_connections(tmp_path):
@@ -162,7 +172,7 @@ def test_calibration_shows_every_stage(tmp_path):
     for pose, stage, live in seen:
         guide = live["guide"]
         if stage == "compare":  # only how it should look: the real arms are what counts
-            assert np.array_equal(live["ur3"], live["fr5"]) and "goal" not in guide
+            assert np.array_equal(live["ur3"], guide["goal"]) and "fr5" not in live
         elif (pose, stage) == (3, "fr5"):  # nothing that would help to make the numbers equal
             assert "goal" in guide and "fr5" not in live and "turn" not in guide
         else:
@@ -255,7 +265,7 @@ def test_calibration(tmp_path):
         p._keys.append((time.monotonic(), "same"))
 
     def rules(third, eye=0.0):
-        thirds = [third] if eye else [third * [1, 1, 1, 1, 1, 0.1], third]
+        thirds = [third] if np.any(eye) else [third * [1, 1, 1, 1, 1, 0.1], third]
         return [
             ("Pose 1.*UR3", turns("ur3", 0, 1.5)), ("Pose 1.*FR5 like", turns("fr5", 0)),
             ("Pose 2.*UR3", turns("ur3", 30)), ("Pose 2.*FR5 like", turns("fr5", 30)),
@@ -265,7 +275,7 @@ def test_calibration(tmp_path):
             ("look the same", same), ("right", "save"), ("Look at these joints", "sure"),
         ]  # fmt: skip
 
-    far = np.array([48, -20, -30, 50, -25, -50])
+    far = np.array([58, -20, -30, 60, -25, -60])
     person = Person(panel, rules(far))
     assert calibration.calibration(b, person).status == "ok", person.results
     assert sum("Pose 3 of 3: move the UR3" in t for t in person.titles) == 2  # it was done again
@@ -274,13 +284,144 @@ def test_calibration(tmp_path):
     assert saved.sign == tuple(sign) and saved.offset_deg == tuple(offset) and saved.calibrated
 
     # A third pose that does not fit shows that something is wrong. The good one stays.
+    wrong = np.array([-90, -90, -90, -90, -90, -130])
     before = b.calibration.read_text()
-    person = Person(panel, rules(far, -110))
+    person = Person(panel, rules(far, wrong))
     assert calibration.calibration(b, person).status == "fail"
     assert "not saved" in person.text("Calibration") and b.calibration.read_text() == before
     b.calibration.unlink()
-    assert calibration.calibration(b, Person(panel, rules(far, -110))).status == "fail"
+    assert calibration.calibration(b, Person(panel, rules(far, wrong))).status == "fail"
     assert not b.calibration.exists()
+
+
+@pytest.mark.parametrize("joint", range(6))
+def test_whoever_says_yes_by_habit_gets_no_wrong_direction_saved(tmp_path, joint):
+    """This joint of the FR5 looks right in pose 1, but turns the other way. The person follows the
+    picture and says yes in poses 1 and 2. In pose 3 they look. That has to be enough."""
+    b, panel = bench(tmp_path)
+    first = np.array(calibration.POSE_DEG)
+
+    def bring_ur3(p):
+        time.sleep(0.05)
+        p.turn("ur3", p.seen["guide"]["goal"], 0.1)
+        p._keys.append((time.monotonic() + 0.05, "next"))
+
+    def as_drawn(p):
+        time.sleep(0.05)
+        p.turn("fr5", p.seen["guide"]["goal"], 0.1)
+        p._keys.append((time.monotonic() + 0.05, "next"))
+
+    def as_it_is(p):
+        right = p.panel.arm("ur3")
+        right[joint] = 2 * first[joint] - right[joint]
+        p.turn("fr5", right, 0.1)
+        p._keys.append((time.monotonic() + 0.1, "next"))
+
+    def same(p):
+        time.sleep(0.65)
+        p._keys.append((time.monotonic(), "same"))
+
+    rules = [("move the UR3", bring_ur3), ("FR5 like this", as_drawn), ("by eye", as_it_is),
+             ("look the same", same), ("right", "save")]  # fmt: skip
+    person = Person(panel, rules)
+    panel.set_arm("ur3", first)
+    panel.set_arm("fr5", first)
+    assert calibration.calibration(b, person).status == "fail"
+    assert "the other way" in person.text(f"J{joint + 1}") and not b.calibration.exists()
+    assert sum("Pose 3 of 3: move the UR3" in t for t in person.titles) == 1  # never sent back
+
+
+@pytest.mark.parametrize("offset", [140.0, 100.0, 37.0])
+@pytest.mark.parametrize("turns", [1, -1])
+def test_a_turned_base_hides_no_wrong_direction_of_joint_1(tmp_path, offset, turns):
+    """The person says yes by habit in poses 1 and 2, and looks only when there is no arrow. At one
+    angle, half of the offset, joint 1 then looks right although it turns the other way. The third
+    pose may be just there: here it is at 70 degrees, for an offset of 140."""
+    b, panel = bench(tmp_path, exact=True)
+
+    def bring_ur3(p):
+        time.sleep(0.05)
+        goal = p.seen["guide"]["goal"].copy()
+        goal[0] = {1: 40.0, 2: 100.0, 3: 70.0}.get(p.seen["guide"]["pose"], goal[0])
+        p.turn("ur3", goal, 0.1)
+        p._keys.append((time.monotonic() + 0.05, "next"))
+
+    def fr5(right):
+        def act(p):
+            time.sleep(0.05)
+            q = p.panel.arm("ur3") if right else p.seen["guide"]["goal"].copy()
+            if right:
+                q[0] = turns * q[0] + offset
+            p.turn("fr5", q, 0.1)
+            p._keys.append((time.monotonic() + 0.1, "next"))
+
+        return act
+
+    def same(p):
+        time.sleep(0.65)
+        p._keys.append((time.monotonic(), "same"))
+
+    rules = [("move the UR3", bring_ur3), ("FR5 like this", fr5(turns == 1)),
+             ("by eye", fr5(True)), ("look the same", same), ("right", "save"),
+             ("Look at these joints", "sure")]  # fmt: skip
+    person = Person(panel, rules)
+    panel.set_arm("ur3", READY + [40, 0, 0, 0, 0, 0])
+    verdict = calibration.calibration(b, person)
+    assert any("Pose 4 of 4: now the FR5, by eye" in t for t in person.titles)
+    if turns == 1:
+        assert verdict.status == "ok", person.results
+        saved = load_config(None, (), b.calibration).mapping
+        assert saved.offset_deg == (offset, 0, 0, 0, 0, 0) and saved.sign == (1,) * 6
+    else:
+        assert verdict.status == "fail" and person.status("J1") == "fail"
+        assert not b.calibration.exists()
+
+
+def test_the_fourth_pose_turns_only_joint_1(tmp_path):
+    b, panel = bench(tmp_path, exact=True)
+    guide = calibration._Guide(b, Person(panel, []), None)
+    now = guide._goal(READY)
+    for _ in range(3):
+        guide.done.append((now, now + [60, 0, 0, 0, 0, 0]))
+        now = guide._goal(now)
+    third = guide.done[-1][0]
+    assert abs(now[0] - third[0]) >= 24 and np.array_equal(now[1:], third[1:])
+    assert guide.limits.low[0] <= now[0] + 60 <= guide.limits.high[0]
+    assert "J1" in guide._useless(third + [19, 0, 0, 0, 0, 0])
+    assert not guide._useless(third + [21, 0, 0, 0, 0, 0])
+
+
+def test_a_last_pose_that_would_show_nothing_is_not_taken(tmp_path):
+    """At a multiple of 45 degrees, both directions give the same angle."""
+    b, panel = bench(tmp_path)
+    guide = calibration._Guide(b, Person(panel, []), None)
+    start = np.array([115.0, -90, 90, -90, -90, 30])
+    second = start + [30, -30, -30, 30, 30, 30]
+    guide.done = [(start, start), (second, second)]
+    goal = guide._goal(start)
+    assert (calibration._from_blind(goal) >= 14.5).all() and not guide._useless(goal)
+    assert "J6" in guide._useless(np.array([-30.0, -60, 30, -120, -120, 2]))
+    guide.done.pop()  # in pose 2 it does not matter
+    assert not guide._useless(np.array([0.0, -60, 0, -120, -120, 0]))
+
+
+@pytest.mark.parametrize(("turned", "ur3"), [(180, -20), (90, 70), (-90, -70)])
+def test_the_arrow_never_leads_the_fr5_past_its_limit(tmp_path, turned, ur3):
+    """The bases look in different directions, so the FR5 stands elsewhere in joint 1."""
+    b, panel = bench(tmp_path)
+    guide = calibration._Guide(b, Person(panel, []), None)
+    now = guide._goal(READY + [ur3, 0, 0, 0, 0, 0])
+    for _ in range(2):
+        guide.done.append((now, now + [turned, 0, 0, 0, 0, 0]))
+        now = guide._goal(now)
+        assert guide.limits.low[0] <= now[0] + turned <= guide.limits.high[0]
+
+
+def test_the_first_pose_takes_the_short_way(tmp_path):
+    b, panel = bench(tmp_path)
+    guide = calibration._Guide(b, Person(panel, []), None)
+    for at in (190, 200, 350, -200):
+        assert abs(guide._goal(READY + [at, 0, 0, 0, 0, 0])[0] - at) <= abs(at) - 100
 
 
 def test_a_calibration_pose_that_looks_different_is_corrected_by_eye(tmp_path):
@@ -485,19 +626,50 @@ def test_a_plug_pulled_from_a_pedal_that_was_not_pressed_proves_nothing(tmp_path
     assert "not held down" in person.text("Pedal unplugged")
 
 
-def test_a_pedal_that_seems_released_while_its_plug_comes_out_is_right(tmp_path):
+@pytest.mark.parametrize(("foot", "status"), [("yes", "ok"), ("no", "skip")])
+def test_a_pedal_that_seems_released_while_its_plug_comes_out(tmp_path, foot, status):
+    """Some do, and that is right. But a foot that has just left the pedal looks the same."""
     b, panel = bench(tmp_path)
 
     def pull(p):
         if not p.panel["pedal"] and p.panel["pedal_cable"]:
             put(pedal=1)(p)
             put(pedal=0)(p)
+            time.sleep(0.1)  # or the page never sees it released
             p.panel["pedal_cable"] = 0
 
     person = Person(panel, [*THREE, ("Does a cable go", "cable"), ("pull out its plug", pull),
-                            ("Did the page notice", "once"), ("", "skip")])  # fmt: skip
+                            ("Was your foot", foot), ("Did the page notice", "once"),
+                            ("", "skip")])  # fmt: skip
     safety.stops(b, person)
-    assert person.status("Pedal unplugged") == "ok"
+    assert person.status("Pedal unplugged") == status
+
+
+@pytest.mark.parametrize("arm", ["ur3", "fr5"])
+def test_another_kind_of_stop_is_no_emergency_stop(tmp_path, monkeypatch, arm):
+    """A protective stop, closed brakes or a door: the program notices them too, but they say
+    nothing about the red button."""
+    from vla_fr5 import practice
+
+    name = "PracticeLeader" if arm == "ur3" else "PracticeFollower"
+    read = getattr(practice, name).read
+
+    def other(self):
+        now = read(self)
+        changed = {"emergency_stop": False}
+        if arm == "fr5":
+            changed["safety_stop"] = now.emergency_stop
+        return replace(now, **changed)
+
+    monkeypatch.setattr(getattr(practice, name), "read", other)
+    b, panel = bench(tmp_path, what="daily")
+    ARM = arm.upper()
+    person = Person(panel, [
+        (f"Press the emergency stop of the {ARM}", put(**{f"{arm}_stop": 1})), ("", "skip"),
+    ])  # fmt: skip
+    assert safety.stops(b, person).status == "fail"
+    assert person.status(f"{ARM} emergency stop") == "fail"
+    assert "something else was noticed" in person.text(f"{ARM} emergency stop")
 
 
 def test_a_pedal_by_radio_is_refused(tmp_path):
@@ -659,7 +831,11 @@ def test_every_way_to_stop(tmp_path):
     assert verdict.status == "ok", (person.results, person.said)
     assert [r["name"] for r in person.results] == list(tests.BY_NAME["every_stop"].must)
     assert verdict.data["tested"] == {6: 10.0}
-    for name, seen in (("Pedal", "released"), ("Emergency stop", "fault"), ("UR3 cable", "leader")):
+    for name, seen in (
+        ("Pedal", "released"),
+        ("Emergency stop", "emergency stop"),
+        ("UR3 cable", "leader"),
+    ):
         assert seen in person.text(name)
 
 
@@ -696,11 +872,180 @@ def test_one_joint(tmp_path):
     assert np.allclose(panel.arm("fr5"), READY, atol=0.3)  # it came back
 
 
+def test_the_first_movement_asks_to_measure_the_tool(tmp_path):
+    """A wrong length of the tool can be typed in and saved. Only a ruler shows it."""
+    table = ["workspace.enabled=true", "workspace.tool_offset_mm=[0, 0, 150]",
+             "workspace.min_tool_height_mm=20"]  # fmt: skip
+    b, panel = bench(tmp_path, *table, joint=6, angle=6.0, speed=10.0, times=1)
+    ticks = []
+    rules = [
+        ("Joint 6 of the FR5", (lambda p: ticks.extend(p.checks), "go")),
+        ("Hold the pedal", hold), ("Was it", "yes"),
+    ]  # fmt: skip
+    assert motion.one_joint(b, Person(panel, rules)).status == "ok"
+    # Its flange is 477 mm above the base in this pose, and the tool points straight down.
+    assert any("tip of the tool is about 327 mm above the base" in t for t in ticks), ticks
+
+
 def test_a_movement_beyond_the_limits_is_refused_before_anything_moves(tmp_path):
     b, panel = bench(tmp_path, joint=2, angle=30.0, speed=5.0, times=1)
     panel.set_arm("fr5", [0, 60, 90, -90, -90, 0])
     with pytest.raises(ReplayError, match="J2 goes from"):
         motion.one_joint(b, Person(panel, []))
+
+
+@pytest.mark.parametrize(
+    ("name", "params"),
+    [("one_joint", {"joint": 6, "angle": 6}), ("stopping", {"joint": 6}), ("repeatability", {})],
+)
+def test_an_fr5_that_was_moved_during_the_checklist_does_not_start(tmp_path, name, params):
+    """Its way was checked from where it stood. Joint 2 would have gone back first, by itself."""
+    b, panel = bench(tmp_path, times=3, **params)
+
+    def move_it(p):
+        p.panel.set_arm("fr5", READY + [0, 2, 0, 0, 0, 0])
+        p._keys.append((time.monotonic() + 0.2, "go"))
+
+    person = Person(panel, [("of the FR5|will swing|second pose", move_it), ("", hold)])
+    with pytest.raises(ConfigError, match="J2 of the FR5 was moved"):
+        getattr(motion, name)(b, person)
+    assert not b.moved and np.allclose(panel.arm("fr5"), READY + [0, 2, 0, 0, 0, 0])
+
+
+def test_only_the_tested_joint_can_move(tmp_path, monkeypatch):
+    b, panel = bench(tmp_path, joint=3, angle=6.0, times=1)
+    seen = []
+
+    def play(config, *_, **__):
+        seen.append(config.motion.joints)
+        raise ConfigError("enough")
+
+    monkeypatch.setattr(motion, "play", play)
+    for test in (motion.one_joint, motion.stopping):
+        with pytest.raises(ConfigError, match="enough"):
+            test(b, Person(panel, [("of the FR5|will swing", "go"), ("", lambda p: None)]))
+    assert seen == [(3,), (3,)]
+
+
+@pytest.mark.parametrize(
+    "name", ["one_joint", "follow", "every_stop", "stopping", "repeatability", "record",
+             "test_recording"]
+)  # fmt: skip
+def test_every_movement_says_first_how_fast_it_will_be(tmp_path, name):
+    b, panel = bench(tmp_path, folder="cubes")
+    run = getattr(motion, name, None) or getattr(data, name)
+
+    class Careful(Person):
+        def choose(self, title, text, *_, **__):
+            self.texts.append(text)
+            raise ConfigError("not today")
+
+    person = Careful(panel, [])
+    with pytest.raises(ConfigError, match="not today"):
+        run(b, person)
+    assert re.search(r"[\d.]+ degrees a second", person.texts[-1])
+
+
+@pytest.mark.parametrize("wrong", [{"fr5_cable": 0}, {"fr5_stop": 2}], ids=["cable", "collision"])
+def test_what_else_stops_the_fr5_is_no_emergency_stop(tmp_path, wrong):
+    """The FR5 stands still then too, but nobody knows yet whether its emergency stop works."""
+    b, panel = bench(tmp_path, speed=10)
+    answers = iter(["other", "yes"])
+
+    def again(p):
+        p.panel["pedal"] = 0
+        time.sleep(0.2)
+        p.panel.set_arm("ur3", p.panel.arm("fr5"))
+        p._keys.append((time.monotonic() + 0.2, "go"))
+
+    def turning(p):
+        hold(p)
+        title, end = p.titles[-1], time.monotonic() + 15
+        while time.monotonic() < end and (p.titles[-1] == title or "while joint 6" in p.titles[-1]):
+            q = p.panel.arm("ur3")
+            q[5] += 5 / 60
+            p.panel.set_arm("ur3", q)
+            time.sleep(1 / 60)
+
+    def stop(p):
+        put(**(wrong if p.titles.count(p.titles[-1]) == 1 else {"fr5_stop": 1}))(p)
+
+    def judge(p):
+        p._keys.append((time.monotonic() + 0.05, next(answers)))
+
+    rules = [("^Next", again), ("Hold the pedal and turn", turning), ("^Press", stop),
+             ("stand still now", judge)]  # fmt: skip
+    person = Person(panel, rules)
+    way = next(w for w in motion.WAYS if w[0] == "Emergency stop")
+    config = replace(b.config, motion=replace(b.config.motion, joints=(6,)))
+    assert motion._stop_once(b, person, config, *way[:4]) == ""
+    assert "Did you really" in person.texts[-1] and not person.results
+    panel["fr5_cable"], panel["fr5_stop"] = 1, 0
+    assert motion._stop_once(b, person, config, *way[:4]) == "done"
+    assert "Did you really" not in person.texts[-1] and person.status("Emergency stop") == "ok"
+
+
+def test_the_picture_is_live_while_the_arms_are_lined_up(tmp_path):
+    b, panel = bench(tmp_path)
+
+    def look(p):
+        assert p.checks == (motion.HOLD_NOW,)  # not with the second half of a double click
+        for angle in (1, 5):
+            p.panel.set_arm("ur3", READY + angle)
+            time.sleep(0.4)
+            seen.append(p.seen["ur3"][0])
+        p.panel["fr5_cable"] = 0
+        time.sleep(1)
+        seen.append(p.seen["arms"]["fr5"])
+        p._stop = True
+
+    seen = []
+    with contextlib.suppress(Stopped):
+        motion._stop_once(b, Person(panel, [("^Next", look)]), b.config, *motion.WAYS[0][:4])
+    assert seen[:2] == [pytest.approx(READY[0] + 1, abs=0.1), pytest.approx(READY[0] + 5, abs=0.1)]
+    assert seen[2]["stale"] and "no new data" in seen[2]["problem"]
+
+
+def test_an_fr5_that_is_lost_while_it_follows_is_shown_as_lost(tmp_path):
+    b, panel = bench(tmp_path)
+    with TeleopSession(b.config, enable_motion=True) as session:
+        until(lambda: session.control.snapshot() is not None)
+        now = session_live(b.config, session.control.snapshot(), 0.0)
+        assert "arms" not in now
+        panel["fr5_cable"] = 0
+        time.sleep(1)
+        lost = session_live(b.config, session.control.snapshot(), 0.0)
+        assert lost["arms"]["fr5"]["stale"]
+
+
+def test_a_stop_counts_in_the_rehearsal_only_if_the_ur3_was_moving(tmp_path):
+    b, panel = bench(tmp_path)
+
+    def steer(p):
+        if p.titles.count(p.titles[-1]) > 1:  # the same instruction with a newer text
+            return
+        hold(p)
+        for i in range(9):
+            p.turn("ur3", READY + 1.5 * (i + 1), 0.25)
+        time.sleep(0.6)  # it stands still
+        p.panel["pedal"] = 0
+        time.sleep(0.6)
+        told.append((p.titles[-1], p.texts[-1], [r["name"] for r in p.results]))
+        hold(p)  # the arm on the screen stands where the UR3 is
+        for i in range(9):
+            p.turn("ur3", READY + 1.5 * (8 - i), 0.25)
+        p.panel["pedal"] = 0
+        time.sleep(0.6)
+        p._keys.append((time.monotonic(), "end"))
+
+    told = []
+    person = Person(panel, [("Hold the UR3", "go"), ("Hold the pedal and move", steer),
+                            ("same way", "yes"), ("", lambda p: None)])  # fmt: skip
+    safety.rehearsal(b, person)
+    title, text, names = told[0]
+    assert title.startswith("Release the pedal while") and "stood still" in text
+    assert "Follows" in names and "Stops" not in names
+    assert person.status("Stops") == "ok"
 
 
 def test_follow(tmp_path):

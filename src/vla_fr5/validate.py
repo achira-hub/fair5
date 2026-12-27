@@ -17,7 +17,7 @@ from numpy.typing import NDArray
 from .episodes import GRIPPER, Episode, Recording, Video, left_out, load
 from .interfaces import Array
 from .mapping import JointLimits
-from .recorder import MAX_GAP_STEPS, PACE_WITHIN
+from .recorder import MAX_GAP_STEPS, MAX_GRIPPER_AGE_S, PACE_WITHIN
 from .store import StoreError
 
 Picture = NDArray[np.uint8]
@@ -49,6 +49,8 @@ wide as itself changes a little more."""
 GRIPPER_CALM_S = 0.3
 """Standing still for so long before a command, the first movement afterwards belongs to it."""
 JITTER_S = 0.01
+OLD_READING_S = 0.03
+"""The FR5 reports every 8 to 20 ms."""
 DROPPED = 0.02
 FLICKER_S = 0.3
 STILL_S, STILL_DEG = 0.5, 5.0
@@ -115,6 +117,14 @@ def _check_timing(e: Episode, result: Result) -> None:
         result.errors.append(f"it has {pace:.1f} steps a second instead of {e.fps:g}")
     if (late := np.percentile(result.jitter_s, 99)) > JITTER_S:
         result.warnings.append(f"uneven steps: 1 in 100 is over {late * 1000:.0f} ms early or late")
+
+    if (old := np.percentile(e.ages_s["follower"], 99)) > OLD_READING_S:
+        result.warnings.append(
+            f"the angles of the FR5 were {old * 1000:.0f} ms old in 1 of 100 steps, so they do not "
+            "fit the pictures. Look at the network cable, and what else runs on this computer"
+        )
+    if "gripper" in e.ages_s and (oldest := e.ages_s["gripper"].max()) > MAX_GRIPPER_AGE_S:
+        result.errors.append(f"the gripper gave no new position for {oldest:.2f} s")
 
 
 def _check_cameras(e: Episode, result: Result) -> None:

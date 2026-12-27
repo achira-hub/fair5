@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import select
 import shutil
 import sys
@@ -26,6 +27,9 @@ from .store import Store
 
 KEYS = {" ": START_STOP, "\r": START_STOP, "\n": START_STOP, "y": YES, "n": NO, "d": DISCARD}
 KEYS |= {"q": QUIT}
+SPECIAL_KEY = re.compile(r"\x1b(?:\[\[?[0-?]*[ -/]*[@-~]|O.|[^\[O])")
+BEGUN_KEY = re.compile(r"\x1b(?:\[\[?[0-?]*[ -/]*|O)?$")
+SPECIAL_KEY_S = 0.1
 
 
 class Keyboard:
@@ -39,6 +43,8 @@ class Keyboard:
             raise ConfigError("record needs a keyboard. Start it directly in a terminal.")
         self._file = sys.stdin.fileno()
         self._before = termios.tcgetattr(self._file)
+        self._begun, self._begun_at = "", 0.0
+        """The beginning of a special key, whose rest has not arrived yet."""
         tty.setcbreak(self._file)
         return self
 
@@ -49,11 +55,18 @@ class Keyboard:
 
     def __call__(self) -> str | None:
         """The key pressed last, or None. Never waits."""
-        text = ""
+        late = time.monotonic() - self._begun_at > SPECIAL_KEY_S
+        text, self._begun = "" if late else self._begun, ""
         while select.select([self._file], [], [], 0)[0]:
             if not (data := os.read(self._file, 64)):
                 break
             text += data.decode(errors="ignore")
+        # An arrow or a function key sends several characters. The last one of "left" is D, which
+        # would throw an episode away.
+        text = SPECIAL_KEY.sub("", text)
+        if begun := BEGUN_KEY.search(text):
+            self._begun, self._begun_at = begun[0], time.monotonic()
+            text = text[: begun.start()]
         return KEYS.get(text[-1:].lower())
 
 

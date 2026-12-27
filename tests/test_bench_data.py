@@ -125,6 +125,18 @@ def test_an_episode_is_repeated_and_compared(recorded):
     assert {"overhead", "recorded overhead"} <= set(person.shown)
 
 
+def test_a_repetition_says_first_how_fast_it_will_be(recorded):
+    b, _, verdict = recorded
+
+    class Careful(Person):
+        def choose(self, title, text, *_, **__):
+            raise ConfigError(text)
+
+    b = replace(b, params={"folder": verdict.data["folder"], "episode": 0, "speed": 0.5})
+    with pytest.raises(ConfigError, match=r"At most [\d.]+ degrees a second"):
+        data.replay(b, Careful(Panel(b.panel), []))
+
+
 def test_a_dry_run_of_an_episode_moves_nothing(recorded):
     person, panel, verdict = repeat(recorded, times=1, dry=True)
     assert verdict.status in ("ok", "warn"), (person.results, person.said)
@@ -179,7 +191,10 @@ def test_trials_of_the_model(tmp_path):
     answers = iter([model.YES, model.NO])
 
     def judge(person):
+        still_braking = "STILL BRAKING" in person.texts[-1]
         release(person)
+        if still_braking:
+            return  # the page asks once more when the FR5 stands
         time.sleep(0.3)
         person._keys.append((time.monotonic(), next(answers)))
 

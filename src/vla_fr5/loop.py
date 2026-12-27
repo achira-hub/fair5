@@ -37,6 +37,7 @@ SNAPSHOT = np.dtype(
         ("follower_t", "f8"),
         ("follower_deg", "f8", 6),
         ("actual_deg", "f8", 6),  # the same, except in a dry run: there the FR5 stands still
+        ("emergency_stop", "i8"),  # the FR5 says that it was this kind of stop
         ("fault_main", "i8"),
         ("fault_sub", "i8"),
         ("queue_len", "i8"),
@@ -131,7 +132,7 @@ class ControlLoop:
                 hold = self._hold(now)
                 out = self.controller.step(now, leader, follower, hold, lateness, stop)
                 entering = out.servo_on and not self._in_servo
-                out = self._carry_out(out, now)
+                out = self._carry_out(out, now, leader, should_stop)
                 self._leader.set_following(self.controller.state is State.FOLLOWING)
 
                 cycle += 1
@@ -142,8 +143,10 @@ class ControlLoop:
                     return
                 # After a delay, carry on from now. Never send a burst of commands to catch up.
                 # Entering servo mode waits for the robot, but nothing is moving yet at that point.
+                # The FR5 counts from its first command, and not from when this line is reached.
                 if entering:
-                    due = self._clock() + self._period
+                    sent = self._command_t >= started  # not if it refused
+                    due = (self._command_t if sent else self._clock()) + self._period
                 elif lateness > self._period:
                     due = started + self._period
                 else:
@@ -192,7 +195,9 @@ class ControlLoop:
         except Exception:  # cannot tell, so treat it as released
             return False
 
-    def _carry_out(self, out: Output, now: float) -> Output:
+    def _carry_out(
+        self, out: Output, now: float, leader: LeaderSample, should_stop: Callable[[], bool]
+    ) -> Output:
         if not out.servo_on:
             if self._in_servo:
                 self._leave_servo(abort=out.abort or out.reason >= Reason.FOLLOWER_STALE)
@@ -203,10 +208,19 @@ class ControlLoop:
                 self._in_servo = True
                 self._follower.servo_start(self._period)
                 # Entering servo mode can take long. Everything must still be as it was.
-                follower = self._follower.read()
-                problem = self.controller.problem_before_the_first_command(self._clock(), follower)
+                leader, follower = self._read_leader(leader), self._follower.read()
+                problem = self.controller.problem_before_the_first_command(
+                    self._clock(), leader, follower
+                )
                 if problem is not Reason.NONE:
                     return self._give_up(out, problem)
+                # The foot comes last, right before the command.
+                if should_stop():
+                    return self._never_mind(out, Reason.SHUTDOWN)
+                if not leader.wanted:
+                    return self._never_mind(out, Reason.NOT_WANTED)
+                if not self._hold(self._clock()):
+                    return self._never_mind(out, Reason.RELEASED)
             elif self._clock() - now > self._hard_s:
                 # It hung after it had looked at the clock. This position is old, and the FR5 may
                 # stand somewhere else by now.
@@ -224,6 +238,14 @@ class ControlLoop:
     def _give_up(self, out: Output, reason: Reason) -> Output:
         self.controller.fail(reason)
         self._leave_servo(abort=True)
+        return replace(
+            out, state=self.controller.state, reason=self.controller.reason, servo_on=False
+        )
+
+    def _never_mind(self, out: Output, reason: Reason) -> Output:
+        """Nobody wants the motion any more, and nothing was sent yet. This is no fault."""
+        self.controller.never_mind(reason)
+        self._leave_servo(abort=False)  # makes it a fault if the FR5 does not confirm
         return replace(
             out, state=self.controller.state, reason=self.controller.reason, servo_on=False
         )
@@ -288,6 +310,7 @@ class ControlLoop:
             follower_t=follower.t,
             follower_deg=follower.q_deg,
             actual_deg=follower.q_deg if follower.actual_deg is None else follower.actual_deg,
+            emergency_stop=follower.emergency_stop,
             fault_main=follower.fault_main,
             fault_sub=follower.fault_sub,
             queue_len=follower.queue_len,

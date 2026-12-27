@@ -7,8 +7,10 @@ passed meanwhile, and refuses anything that is too old. This class only connects
 from __future__ import annotations
 
 import logging
+import os
 import time
 from dataclasses import replace
+from pathlib import Path
 from statistics import median
 from typing import Any
 
@@ -18,6 +20,7 @@ from numpy.typing import NDArray
 from .dataset_fields import JOINT_NAMES, units
 from .interfaces import Array, DriverError, Model
 
+log = logging.getLogger(__name__)
 STATE = "observation.state"
 PICTURES = "observation.images."
 CONNECT_TIMEOUT_S = 8.0
@@ -26,9 +29,30 @@ LONGEST_PREDICTION_S = 5.0
 NO_ANSWER = """No model answers at {address}. Look at these, in this order:
   1. The output of `./vla serve` on the GPU computer must say "Policy server ready".
   2. The ssh command that it shows must still be running here, in a second terminal. If it ended
-     by itself and says "cannot listen to port", an old one is still open. Close that one first.
+     by itself, look at what it says, and give the whole command again.
+  3. The address of the model must be "private" in the settings. That is where the command leads.
 Details: {why}"""
+PRIVATE, PRIVATE_FOLDER = "private", ".vla-fr5"
+"""The same folder as in the command that `./vla serve` gives for the tunnel."""
 MODES = {"chunk": "chunk", "rtc": "rtc_guided"}
+
+
+def endpoint(address: str) -> str:
+    """Where to look for the model. A port of this computer can be taken by every user of it, who
+    could then answer in place of the model. A file in a folder of your own cannot."""
+    if address != PRIVATE:
+        if address.startswith("tcp/"):
+            log.warning("%s: every user of that computer could answer in its place", address)
+        return address
+    folder = Path.home() / PRIVATE_FOLDER
+    folder.mkdir(mode=0o700, exist_ok=True)
+    found = folder.stat()
+    if found.st_uid != os.getuid() or found.st_mode & 0o077:
+        raise DriverError(
+            f"{folder} is open to other users, who could then answer in place of the model. Give: "
+            f"chmod 700 {folder}"
+        )
+    return f"unixsock-stream/{folder / 'model'}"
 
 
 class LeRobotModel(Model):
@@ -65,6 +89,7 @@ class LeRobotModel(Model):
     # --- connecting -----------------------------------------------------------------------------
 
     def connect(self) -> None:
+        self._endpoint = endpoint(self._address)
         logging.getLogger("lerobot").setLevel(logging.CRITICAL)  # `problem` tells what matters
         try:
             self._connect()
@@ -83,7 +108,7 @@ class LeRobotModel(Model):
 
         semantics = units(self._robot) if self._robot else "any"
         config = RemoteInferenceConfig(
-            endpoint=self._address,
+            endpoint=self._endpoint,
             deployment=self._name,
             mode=self._mode,
             semantics=semantics,

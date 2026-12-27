@@ -23,7 +23,7 @@ Every command, setting and safety rule. New to the project? Start with the [fron
 | 4 | FR5 motion | **Locked in the program** until Phase 4 is approved. The one-joint mode is built and tested on both simulated controllers. Steps for the real robot are in [docs/FIRST_MOTION.md](FIRST_MOTION.md) |
 | 5 | Cameras and `record` | Done and approved. Tested with stand-ins, video files and both simulated controllers, not yet with real cameras or robots. The driver for your gripper is still missing, because its model is not known |
 | 6 | `validate` and `replay` | Done and approved. Tested the same way. `replay` on the real FR5 is locked together with phase 4 |
-| Page in the browser | `web`: settings, tests of all hardware and of safety, recording, looking at recordings, repeating them, trained models | Done and approved. Tested with the practice arms, and its most important motion tests on FAIRINO's simulated controller, not yet with real hardware. Everything that moves the real FR5 is locked together with phase 4. All software of the robot computer was reviewed for safety, see [docs/REVIEW.md](REVIEW.md), [the second](REVIEW_2.md) and [the third review](REVIEW_3.md) |
+| Page in the browser | `web`: settings, tests of all hardware and of safety, recording, looking at recordings, repeating them, trained models | Done and approved. Tested with the practice arms, and its most important motion tests on FAIRINO's simulated controller, not yet with real hardware. Everything that moves the real FR5 is locked together with phase 4. All software of the robot computer was reviewed for safety, see [docs/REVIEW.md](REVIEW.md), [the second](REVIEW_2.md), [the third](REVIEW_3.md) and [the fourth review](REVIEW_4.md) |
 | Trained models | `run` and `check-model` | Done and approved. Tested with small untrained versions of pi0.5 and GR00T and on the simulated FR5 controllers, not yet with a trained model or an A100. On the real FR5 it is locked together with phase 4. See [docs/INFERENCE.md](INFERENCE.md) |
 
 On the real robots, phase 3 comes next. Fine-tuning pi0.5 and GR00T is a separate part with its own phases, see [training/README.md](../training/README.md).
@@ -75,7 +75,9 @@ The instructions come from `tasks` in your settings. They appear in random order
 
 **The first camera in your settings sets the pace.** Each of its pictures triggers one step, together with the newest picture of the other cameras and the newest joint angles. So use a camera that really delivers 30 pictures a second, also in the light of your lab.
 
-**A recording cannot be continued with another setup**, because a model would then learn from a mixture. This is refused: another generation of the FR5, another gripper, gripper type or gripper input, another picture rate, or other speed limits. Use the old settings, or a new folder.
+**Your own files are safe.** If you keep other files in the folder of a dataset, `record` never deletes or changes them. A folder without a single episode that holds something else is refused.
+
+**A recording cannot be continued with another setup**, because a model would then learn from a mixture. This is refused: another generation of the FR5, another gripper, gripper type or gripper input, a tool that is more than 5 mm longer or shorter, another camera driver, camera option or picture rate, or other speed limits. Another plug is no other device. Use the old settings, or a new folder.
 
 Each dataset also holds `meta/vla_fr5_sessions.jsonl`, with the settings, calibration, robots and software versions of every session, and `meta/vla_fr5_episodes.jsonl`, with the result of every episode.
 
@@ -138,15 +140,18 @@ uv run vla-fr5 run --mock results/practice
 
 With `--recording DATASET`, the screen shows where the recorded episodes begin and which joint to turn, and the words of your tasks are checked. Use a new results folder for each model.
 
-The instructions come from `tasks`. They must be the ones from the recordings, word for word. Each gets equally many trials, in random order. The success rate is shown with its 95% range: 8 of 10 can mean anything from 49% to 94%, so compare two models only after many trials. A winner is named only if equal models would differ that much in at most 1 of 100 cases. This is strict on purpose: whoever looks after every trial would otherwise find a winner that is none. In an unfair comparison, no winner is named.
+The instructions come from `tasks`. They must be the ones from the recordings, word for word. Each gets equally many trials, in random order. The success rate is shown with its 95% range: 8 of 10 can mean anything from 49% to 94%, so compare two models only after many trials. A winner is named only if equal models would differ that much in fewer than 1 of 100 cases (0.8%). This is strict on purpose: whoever looks after every trial would otherwise find a winner that is none. With this limit, that happens in at most 5% of all comparisons, up to 100 trials with each model. In an unfair comparison, no winner is named.
 
-A trial that you do not count is still kept, and its number is shown. `results` compares two models task by task, so a model gains nothing if an easy task was tried more often. It warns if the speed or another setting was not the same.
+A trial that you do not count is still kept, and its number is shown. `results` compares two models task by task, so a model gains nothing if an easy task was tried more often. It warns if the speed or any other setting of the motion, the safety limits, the tool, the gripper, the cameras or the model was not the same, and if a line of the results cannot be read.
+
+The model must run at the speed of the recordings. **If the cameras are slower or faster than that by more than 10% over 3 s, the trial ends. If the whole trial was more than 5% off, it does not count.** The cause is usually a camera in weak light.
 
 **What stops it**, besides the causes [below](#how-it-keeps-the-fr5-safe):
 
 | Cause | What happens |
 |---|---|
 | The model wants to go more than 8 degrees away from the FR5 | Slows down. You can start a new trial |
+| The first picture after the press is old or missing | The FR5 does not start. Release the pedal and try again |
 | A prediction is late | The FR5 waits where it is, for at most 1 s. Then it is a fault |
 | The model, its computer or the connection fails | Slows down and stays stopped |
 | A camera gives no new picture | The trial ends |
@@ -202,7 +207,7 @@ FAIRINO's SDK is not on PyPI. This downloads the one for your firmware version, 
 sim/fetch.sh 3.8.3
 ```
 
-If your file has a `cameras` section, it replaces the default cameras completely.
+If your file has a `cameras` section, it replaces the default cameras completely. A camera cannot have the name `leader`, `follower`, `command` or `gripper`, because the recordings use these for something else.
 
 ### Your own gripper, camera, pedal, arm or model
 
@@ -238,6 +243,7 @@ These rules are easy to get wrong:
 
 - It must say when the pedal itself last answered, not when the program asked. Otherwise a pedal that was unplugged while pressed counts as pressed for ever.
 - It must answer within 0.1 s. Later counts as released.
+- `pressed` must be `True` or `False`. A text or a number from the device ends the session with an error, because the text `"0"` would count as pressed.
 - Its times must come from `time.monotonic()`. A time from another clock ends the session with an error.
 
 The tests **Pedal** and **Pedal unplugged** on the page measure both. On Linux, a serial pedal or gripper needs `sudo usermod -aG dialout $USER` once.
@@ -266,12 +272,12 @@ Any input works with any gripper. An open/close gripper with an analogue input s
 - Phase 4 is approved. The control process itself refuses before that. Every driver that is not one of the program's own stand-ins counts as a real FR5.
 - The UR3 and the pedal are real, and the calibration is saved.
 - The length of the tool, or that nothing is mounted, and the lowest allowed height of its tip are set.
-- Every earlier test on the page was passed with the settings in use now, for the joints that will move, and at this speed. The first test at a new speed may be at most twice as fast as the last one that was passed.
+- Every earlier test on the page was passed with the settings in use now, for the joints that will move, and at this speed. A joint moves at 5 degrees per second at most the first time in each test, and then at most twice as fast as what it has passed.
 - Every way to stop was tried while joint 6 moved. Only then may another joint move.
 - The pedal, the unplugged pedal and both emergency stops were tested today. For a recording or a trial, the cameras too.
 - The robots, their firmware and this computer are still the ones that were tested. The control process asks them again after it has connected, before the UR3 becomes loose. A repeated recording, a model and some tests move the FR5 without the UR3, so then only the FR5 is asked. The program cannot tell two robots of the same model and firmware apart.
 - Other users of this computer cannot change your settings, the calibration, the list of passed tests or the FAIRINO SDK. Otherwise the message gives you the command that repairs it.
-- A trained model passed the test of its answers and a dry run. This counts only for this one model.
+- A trained model passed the test of its answers and a dry run. This counts only for this one model, and the address of the model is `private`. At any other address, nobody can check who answers.
 - You have confirmed the checklist. The tests are looked at again after that, in case it was open for long.
 
 **It follows only while hold-to-run is held.** A press counts only after the pedal was seen released, so a stuck pedal starts nothing. Each press repeats these checks. If one fails, the FR5 stays still and the message names the joints concerned:
@@ -291,16 +297,22 @@ Any input works with any gripper. An open/close gripper with an analogue input s
 | Pedal released, Ctrl+C or Ctrl+Z, stop button, terminal or program closed | Slows down, holds, leaves servo mode |
 | UR3 more than 15 degrees ahead of the FR5 | Same. Line the arms up and press again |
 | Tool reaches the workspace edge or its lowest height | Same |
+| The end of a trial, for whatever reason | Same, also if the pedal is still held. The next trial needs a new press |
 | The tab of the browser in which you last pressed something is closed, frozen, or loses the program. Other open tabs do not count | Same, after about 2 seconds |
 | The program behind the page hangs | Same, after about 2 seconds |
 | A test on the page hangs after **Stop the test** | Same, after 3 seconds |
-| UR3 data older than 50 ms, UR3 stopped or no longer in hand-guiding, missed deadlines, pedal unplugged or silent for 0.1 s | Same, and stays stopped |
+| UR3 data older than 50 ms, UR3 stopped or no longer in hand-guiding, missed deadlines, pedal unplugged | Same, and stays stopped |
+| Pedal silent for 0.1 s | Same. It counts as released. If it answers again, it must be seen released and then pressed before anything moves |
 | This computer stood still for more than 50 ms, or was asleep. Switch off its automatic sleep | Leaves servo mode without any new position, and stays stopped |
-| FR5 fault, collision, lost data, SDK error, more than 5 degrees off its command, commands piling up | Sends stop at once, leaves servo mode, and stays stopped |
+| FR5 fault, collision, lost data, SDK error, more than 5 degrees off its command, its tool measured more than 5 mm outside the workspace, commands piling up | Sends stop at once, leaves servo mode, and stays stopped |
 
-"Stays stopped" means that you must restart the program after fixing the cause. **The UR3 is still loose then. Hold it until the program ends.**
+"Stays stopped" means that you must restart the program after fixing the cause. **The UR3 is still loose then. Hold it until the program has ended and you feel that it is stiff.** If the program cannot confirm that, it says so.
+
+**A position is never sent twice.** If the answer of the FR5 to one position is lost, the program stops the FR5 in place of asking again, because the first one may have arrived. A stop may be sent again.
 
 ### What the software cannot protect against
+
+**Nothing in this program is a certified safety function.** It runs on an ordinary computer. A fence or enough distance, an enabling switch that is wired directly to the FR5's controller, tested emergency stops and measured stopping distances cannot be replaced by it. See [First motion](FIRST_MOTION.md#what-must-be-ready).
 
 - **The FR5 does not protect itself from wrong commands.** On FAIRINO's simulated controller, commands were carried out at 300 deg/s and even outside servo mode. Set its own speed and joint limits on the pendant.
 - **The red button on the page is not an emergency stop.** It needs the browser and the computer. In danger, press the emergency stop.

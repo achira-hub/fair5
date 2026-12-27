@@ -11,7 +11,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from contextlib import ExitStack
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -27,14 +27,17 @@ from .interfaces import Frame, Model
 from .mapping import JointLimits
 from .messages import explain
 from .record import Keyboard, Screen, _show
-from .recorder import MAX_GRIPPER_AGE_S
+from .recorder import MAX_GRIPPER_AGE_S, PACE_WITHIN
 from .results import hardly_moved, same_model_elsewhere
 from .session import TeleopSession
 from .start_pose import StartPose, read_start_poses
+from .store import lasting
 from .trials import ANY_START, Stage, Trials
 
 Watch = Callable[["np.void", "dict[str, Frame]", "Trials", "Guide", float], None]
 
+PACE_S = 3.0
+"""The pace is judged over this time while a trial runs."""
 MAX_SNAPSHOT_AGE_S = 0.05
 TRAILING_STEPS = 12
 """The FR5 never trails farther than this many steps, unless the model is faster than allowed."""
@@ -71,6 +74,25 @@ def check_setup(config: Config, enable_motion: bool) -> str | None:
     if names := [name for name, driver in parts.items() if drivers.is_mock(driver)]:
         raise ConfigError(f"{', '.join(names)}: still a mock. The model would see made-up values.")
     return "fr5"
+
+
+def settings_of_trial(config: Config) -> dict[str, Any]:
+    """Everything that decides how the FR5 follows the model, as in the settings. Trials with other
+    values are no fair comparison."""
+    return {
+        "motion": asdict(config.motion), "safety": asdict(config.safety),
+        "limits": asdict(config.limits), "workspace": asdict(config.workspace),
+        "model": {"max_gap_deg": config.model.max_gap_deg, "options": config.model.options},
+        "dataset": {
+            "fps": config.dataset.fps, "max_episode_s": config.dataset.max_episode_s,
+            "max_picture_age_s": config.dataset.max_picture_age_s,
+        },
+        "gripper": asdict(config.gripper) | {"options": lasting(config.gripper.options)},
+        "cameras": {
+            name: asdict(camera) | {"options": lasting(camera.options)}
+            for name, camera in config.cameras.items()
+        },
+    }  # fmt: skip
 
 
 def model_config(config: Config, enable_motion: bool, slower: int = 1) -> Config:
@@ -136,7 +158,7 @@ def run_model(
     starts = recording or {}
     if isinstance(starts, Path):
         starts = read_start_poses(starts, config.tasks)
-    config = model_config(config, enable_motion, slower)
+    asked, config = config, model_config(config, enable_motion, slower)
     model = drivers.make_model(config, robot, slower)
     with ExitStack() as stack:
         stack.callback(model.close)
@@ -149,6 +171,7 @@ def run_model(
         show(f"This model answers: {model.identity()}\n")
         approve(model.identity())
         screen, guide = screen or Screen(show), Guide(model, slower)
+        pace = Pace(config.dataset.fps)
         trials = Trials(
             config.tasks,
             folder if enable_motion else None,
@@ -158,6 +181,7 @@ def run_model(
             slower=slower,
             start=lambda task: f"this pose ({starts[task]})" if starts else ANY_START,
             remark=lambda s: HARDLY_MOVED if hardly_moved(guide.moved_deg, s) else "",
+            unfair=pace.whole,
         )
         if enable_motion:
             if practice:
@@ -183,13 +207,71 @@ def run_model(
         )
         trials.invite()
         code = _loop(
-            config, session, cameras, model, guide, trials, keyboard, screen, stop, starts, watch
+            config,
+            session,
+            cameras,
+            model,
+            guide,
+            trials,
+            keyboard,
+            screen,
+            stop,
+            starts,
+            watch,
+            pace,
+            settings_of_trial(asked),
         )
         if enable_motion:
             screen.say(trials.summary())
         if folder and enable_motion and trials.done:
             screen.say(f"Results: {folder}. To compare models: vla-fr5 results FOLDER FOLDER")
     return code
+
+
+class Pace:
+    """How many steps a second the model really gets. The camera sets that pace. In weak light many
+    cameras slow down, and others give more pictures than were asked for. The movement is then
+    slower or faster than in the recordings, and the trial says nothing about the model."""
+
+    def __init__(self, fps: float) -> None:
+        self._fps = fps
+        self._steps: list[float] = []
+
+    def begin(self) -> None:
+        self._steps = []
+
+    def step(self, now: float) -> None:
+        self._steps.append(now)
+
+    @property
+    def steps_per_s(self) -> float | None:
+        """None if there were too few steps to say."""
+        return _rate(self._steps, 1.0)
+
+    def now(self) -> str:
+        """Why this trial cannot go on, or an empty text. Looks only at the last moments."""
+        newest = self._steps[-1] if self._steps else 0.0
+        while_ago = next((i for i, t in enumerate(self._steps) if t >= newest - PACE_S), 0)
+        rate = _rate(self._steps[while_ago:], 0.9 * PACE_S)
+        return self._wrong(rate, 2 * PACE_WITHIN)
+
+    def whole(self) -> str:
+        """Why this trial does not count, or an empty text."""
+        return self._wrong(self.steps_per_s, PACE_WITHIN)
+
+    def _wrong(self, rate: float | None, within: float) -> str:
+        if rate is None or abs(rate / self._fps - 1) <= within:
+            return ""
+        return (
+            f"The model got {rate:.1f} steps a second instead of {self._fps:g}, so it moved at the "
+            "wrong speed. Look at the light, the cameras and what else runs on this computer."
+        )
+
+
+def _rate(times: list[float], at_least_s: float) -> float | None:
+    if len(times) < 2 or times[-1] - times[0] < at_least_s:
+        return None
+    return (len(times) - 1) / (times[-1] - times[0])
 
 
 class Guide:
@@ -268,7 +350,7 @@ class Guide:
         elif not following:
             # So the first target after the next press is where the FR5 stands.
             self._target = np.radians(snapshot["follower_deg"])
-        # Otherwise the pedal is held outside a trial: stay at the last target.
+        # Otherwise the trial has just ended, and the FR5 brakes.
         return self._target
 
     def _reached(self, snapshot: np.void) -> int:
@@ -298,6 +380,8 @@ def _loop(
     stop: Callable[[], bool],
     starts: dict[str, StartPose],
     watch: Watch,
+    pace: Pace,
+    settings: dict[str, Any],
 ) -> int:
     def facts() -> dict[str, Any]:
         delays = model.delays_s() or [0.0]
@@ -307,13 +391,25 @@ def _loop(
             "moved_deg": round(guide.moved_deg, 2),
             "start_deg": guide.began_deg.round(2).tolist(),
             "delay_ms": [round(float(np.median(delays)) * 1000), round(max(delays) * 1000)],
-            "max_speed_deg_s": config.motion.max_speed_deg_s * guide.slower,  # as in the settings
-            "options": config.model.options,
+            "steps_per_s": round(pace.steps_per_s or 0.0, 2) or None,
+            "settings": settings,
         }
 
     try:
         return _run_trials(
-            config, session, cameras, model, guide, trials, keys, screen, stop, starts, watch, facts
+            config,
+            session,
+            cameras,
+            model,
+            guide,
+            trials,
+            keys,
+            screen,
+            stop,
+            starts,
+            watch,
+            facts,
+            pace,
         )
     finally:
         # Ctrl+C at the question, or an error. A failed trial must not vanish because of that.
@@ -333,6 +429,7 @@ def _run_trials(
     starts: dict[str, StartPose],
     watch: Watch,
     facts: Callable[[], dict[str, Any]],
+    pace: Pace,
 ) -> int:
     limits = JointLimits.from_config(config.limits)
     period = 1 / config.dataset.fps
@@ -365,6 +462,11 @@ def _run_trials(
         blind = _blind(now, s, pictures, config.dataset.max_picture_age_s, gripper_age_s)
         if trials.running and (broken or blind):
             trials.end(now, f"Stopped. {broken or blind}")
+        # The first picture of a trial counts too, and not only those after it.
+        hindered = blind if trials.stage is Stage.WAITING else ""
+        if hindered and not trials.hindrance:
+            screen.say(f"The model cannot start yet. {hindered} Release the pedal, and try again.")
+        trials.hindrance = hindered
         if broken and trials.stage is not Stage.REVIEW:  # a trial still gets its verdict
             screen.say(f"Stopped. {broken}\nFix the cause, then give the same command.")
             return 1
@@ -374,11 +476,18 @@ def _run_trials(
         shown = reason
 
         following = state is State.FOLLOWING and bool(s["command_valid"])
+        ran = trials.running
         trials.step(now, following, text or "The FR5 stopped.", keys(), facts)
+        if trials.running:
+            if not ran:
+                pace.begin()
+            pace.step(now)
+            if wrong := pace.now():
+                trials.end(now, f"Stopped. {wrong}")
         target = guide.step(
             trials.running and following, following, trials.task, s, pictures, session.gripper.state
         )
-        session.control.send_target(target, ok=model.problem() is None)
+        session.control.send_target(target, go=trials.may_move, ok=model.problem() is None)
         watch(s, pictures, trials, guide, session.gripper.state)
         if count % 5 == 0:
             screen.status(status_line(s, trials, guide, model, session.gripper.state, starts))

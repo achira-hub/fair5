@@ -25,9 +25,12 @@ class Table:
         self.now += after
         self.trials.step(self.now, following, why, key, lambda: {"waits": 3})
 
-    def trial(self, verdict, seconds=2.0):
+    def begin(self):
         self.step(START_STOP)
         self.step(following=True)
+
+    def trial(self, verdict, seconds=2.0):
+        self.begin()
         self.step(following=True, after=seconds)
         self.step(following=False)
         self.step(verdict)
@@ -48,16 +51,28 @@ def test_the_model_runs_only_after_start_and_pedal(tmp_path):
     assert t.trials.running
 
 
-def test_pressing_start_while_holding_the_pedal_works_too(tmp_path):
+def test_the_fr5_may_move_only_while_a_trial_waits_or_runs(tmp_path):
     t = Table(tmp_path)
+    t.step(following=True)
+    assert not t.trials.may_move
+    t.step(START_STOP)
+    assert t.trials.may_move and not t.trials.running
+    t.trials.hindrance = "The wrist camera gave no new picture."
+    t.step(following=True)
+    assert not t.trials.may_move and not t.trials.running
+    t.trials.hindrance = ""
+    t.step(following=True)
+    assert t.trials.may_move and t.trials.running
     t.step(START_STOP, following=True)
-    assert t.trials.running
+    assert t.trials.stage is Stage.REVIEW and not t.trials.may_move
+    t.step(YES)
+    assert t.trials.stage is Stage.READY and not t.trials.may_move
 
 
 @pytest.mark.parametrize("key", [START_STOP, DISCARD, QUIT])
 def test_every_way_to_end_a_trial_asks_for_the_verdict(tmp_path, key):
     t = Table(tmp_path)
-    t.step(START_STOP, following=True)
+    t.begin()
     t.step(key, following=True)
     assert t.trials.stage is Stage.REVIEW and not t.trials.running
     t.step(following=True, after=100)  # holding the pedal does not start it again
@@ -66,11 +81,11 @@ def test_every_way_to_end_a_trial_asks_for_the_verdict(tmp_path, key):
 
 def test_a_trial_ends_when_the_pedal_is_released_or_after_the_time(tmp_path):
     t = Table(tmp_path, longest_s=5)
-    t.step(START_STOP, following=True)
+    t.begin()
     t.step(following=False, why="The pedal was released.")
     assert t.trials.stage is Stage.REVIEW and "The pedal was released." in t.said[-1]
     t.step(NO)
-    t.step(START_STOP, following=True)
+    t.begin()
     t.step(following=True, after=4.9)
     assert t.trials.running
     t.step(following=True, after=0.2)

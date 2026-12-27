@@ -141,6 +141,9 @@ class Workspace:
             high_mm=np.maximum(self.high_mm - by_mm, but_with),
         )
 
+    def larger(self, by_mm: float) -> Workspace:
+        return replace(self, low_mm=self.low_mm - by_mm, high_mm=self.high_mm + by_mm)
+
     def tool_point(self, q_deg: ArrayLike) -> Array:
         pose = flange_pose(q_deg, self.generation)
         return pose[:3, :3] @ self.tool_offset_mm + pose[:3, 3]

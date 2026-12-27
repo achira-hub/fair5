@@ -70,6 +70,16 @@ class Terminal:
                 self.text += os.read(self._ours, 65536).decode(errors="ignore")
         self.text = self.text.partition(wanted)[2]
 
+    def ends(self, within_s: float = 20) -> int:
+        """The exit code. Reads on until then, as a terminal does. The program resets the terminal
+        at the end, and that waits until all of its text has been read."""
+        deadline = time.monotonic() + within_s
+        while (code := self.program.poll()) is None:
+            assert time.monotonic() < deadline, f"still running: {self.text[-3000:]}"
+            if select.select([self._ours], [], [], 0.05)[0]:
+                self.text += os.read(self._ours, 65536).decode(errors="ignore")
+        return code
+
     def waits_for_enter(self) -> bool:
         import termios
 

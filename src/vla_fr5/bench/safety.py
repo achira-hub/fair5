@@ -9,17 +9,21 @@ from typing import Any
 import numpy as np
 
 from .. import drivers
+from ..config import Config
 from ..controller import Reason, State
 from ..interfaces import Button, ButtonSample, DriverError
 from ..pedal import read_pedal
 from ..practice import with_screen_pedal
 from ..session import TeleopSession
 from .arms import Arms, session_live
+from .motion import HOLD_NOW
 from .setup import Bench, hardware
 from .talk import Talk, Verdict
 
 PRESSES = 3
 FOLLOWED_DEG, FOLLOWED_S = 5.0, 2.0
+MOVING_DEG_S, MOVING_S = 1.0, 0.2
+"""The UR3 was moving when the pedal was released if it was faster than this, for this time."""
 APART_DEG = 10.0
 FEW = 3
 """Late cycles that mean nothing yet."""
@@ -28,8 +32,10 @@ AGAIN = 'Press "Emergency stop" beside {} at the bottom again'
 """In practice, where a stop is a button on the page."""
 NOTHING = {"nothing": "I did it, and nothing happened here"}
 """Without this button, a stop that the program does not notice could only be skipped."""
+NOT_HELD = "not tested, because the pedal was not held down when its plug came out"
 IGNORED = "it was not noticed. Do not let the FR5 move before this is clear"
 JUST_NOW_S = 0.5
+OTHER_STOP_S = 1.0
 RADIO = (
     "a pedal without a cable can count as pressed for ever when its battery is empty. Use one with "
     "a cable"
@@ -128,11 +134,18 @@ def _pedal(b: Bench, talk: Talk) -> None:
                 return talk.result("Pedal unplugged", "skip", "not tested")
             case "nothing":
                 return talk.result("Pedal unplugged", "fail", IGNORED)
+            case "just before":
+                # Some pedals seem released for a moment while their plug comes out. That is right,
+                # but it looks the same as a foot that had left the pedal, and that proves nothing.
+                foot = talk.choose(
+                    "Was your foot still on the pedal when the plug came out?",
+                    "The pedal seemed released just before it was gone.",
+                    {"yes": "Yes, I held it down the whole time", "no": "No, or I am not sure"},
+                )
+                if foot == "no":
+                    return talk.result("Pedal unplugged", "skip", NOT_HELD)
             case "released":
-                return talk.result(
-                    "Pedal unplugged", "skip",
-                    "not tested, because the pedal was not held down when its plug came out",
-                )  # fmt: skip
+                return talk.result("Pedal unplugged", "skip", NOT_HELD)
         talk.live(hold=False)
         # The program cannot know when the plug came out. A driver that needs seconds to notice it
         # is as dangerous as one that never does.
@@ -162,7 +175,7 @@ def _by_radio(talk: Talk) -> bool:
 
 
 def _pull_out(b: Bench, talk: Talk, pedal: Button, limit: float) -> str:
-    """The button that was pressed, "gone", or "released" if nothing was proved."""
+    """The button that was pressed, "gone", or "just before" and "released" if it was not held."""
     held, pressed_at = read_pedal(pedal).pressed, float("-inf")
 
     def ask() -> None:
@@ -182,8 +195,10 @@ def _pull_out(b: Bench, talk: Talk, pedal: Button, limit: float) -> str:
         except DriverError:
             sample = None
         if sample is None or time.monotonic() - sample.t > limit:
-            # Some pedals seem released for a moment while their plug comes out. That is right too.
-            return "gone" if time.monotonic() - pressed_at < limit + JUST_NOW_S else "released"
+            if held:
+                return "gone"
+            now = time.monotonic()
+            return "just before" if now - pressed_at < limit + JUST_NOW_S else "released"
         if sample.pressed:
             pressed_at = time.monotonic()
         talk.live(hold=sample.pressed)
@@ -215,9 +230,9 @@ def _connects(connect: Callable[[], Any]) -> bool | None:
 
 
 def _until(
-    talk: Talk, title: str, text: str, seen: Callable[[], bool | None], buttons: Any = SKIP
+    talk: Talk, title: str, text: str, seen: Callable[[], bool | str | None], buttons: Any = SKIP
 ) -> str:
-    """The button that was pressed, or an empty text if it was seen."""
+    """The button that was pressed, what `seen` found, or an empty text if it was simply seen."""
     talk.pressed()
     talk.now(title, text, buttons)
     answer = talk.wait(seen)
@@ -233,20 +248,35 @@ def _not_seen(talk: Talk, label: str, answer: str) -> None:
 def _emergency_stop(b: Bench, talk: Talk, arm: str, press: str, clear: str) -> None:
     label = f"{arm.upper()} emergency stop"
     with Arms(b.config, (arm,)) as arms:
+        other, since = "", 0.0
 
-        def stopped() -> bool | None:
+        def stopped() -> bool | str | None:
+            nonlocal other, since
             now = arms.read()
             talk.live(**arms.live(now))
             values = now[arm]
             if values["stale"]:
                 raise DriverError(f"the {arm.upper()} {values['problem']}")
-            return True if values.get("stop") or (arm == "ur3" and values["problem"]) else None
+            if values["stop"]:
+                return True
+            # Brakes that close, a protective stop or a door look much the same. Give it a moment:
+            # the robot may tell first that it no longer runs, and only then why.
+            if values["problem"] != other:
+                other, since = values["problem"], time.monotonic()
+            return "other" if other and time.monotonic() - since > OTHER_STOP_S else None
 
-        if stopped():
+        if stopped() or other:
             return talk.result(label, "fail", f"it is stopped already. {clear}, and start again")
         text = "Nothing is moving, so this is a test of the signal."
         text += b.how("", f" In practice, its button is at the bottom, beside {arm.upper()}.")
-        if answer := _until(talk, press, text, stopped, {**NOTHING, **SKIP}):
+        answer = _until(talk, press, text, stopped, {**NOTHING, **SKIP})
+        if answer == "other":
+            return talk.result(
+                label, "fail",
+                f"something else was noticed: the {arm.upper()} {other}. Clear that, start again, "
+                "and press only the emergency stop",
+            )  # fmt: skip
+        if answer:
             return _not_seen(talk, label, answer)
 
         def running() -> bool | None:
@@ -305,6 +335,18 @@ def _cable(b: Bench, talk: Talk, arm: str, robot: str) -> None:
 # --- the whole program without motion ------------------------------------------------------------
 
 
+def weight_on_ur3(config: Config) -> str:
+    """The program sends these numbers to the UR3 as soon as it becomes loose."""
+    kg, centre = config.leader.payload_kg, config.leader.payload_cog_m
+    where = ", ".join(f"{1000 * x:g}" for x in centre or ())
+    if not kg:
+        return "Nothing at all is mounted on the UR3. The program sets its weight to 0 kg"
+    return (
+        f"What is mounted on the UR3 weighs {kg:g} kg, with its centre at {where} mm from the "
+        "flange. The program sets this in the UR3, instead of what its pendant says"
+    )
+
+
 def rehearsal(b: Bench, talk: Talk) -> Verdict:
     """The real control loop with the real arms. Only its last step is missing: the FR5 gets no
     command. The page draws where it would be."""
@@ -312,16 +354,15 @@ def rehearsal(b: Bench, talk: Talk) -> Verdict:
     stand_in = drivers.is_mock(config.inputs.hold.driver)
     if stand_in and b.panel is None and (screen := b.params.get("screen_pedal")):
         config = with_screen_pedal(config, screen)
+    on_ur3 = () if b.panel else (
+        weight_on_ur3(config),
+        "No program that I need is running on the UR3",
+    )  # fmt: skip
     answer = talk.choose(
         "Hold the UR3 before you go on",
         "The UR3 becomes loose and can be moved by hand. The FR5 stands still the whole time.",
         {"go": "I hold it. Go on"},
-        checks=(
-            "The payload of the UR3 is set correctly",
-            "No program that I need is running on the UR3",
-        )
-        if b.panel is None
-        else (),
+        checks=(*on_ur3, HOLD_NOW),
     )
     assert answer == "go"
     tasks = {
@@ -337,11 +378,17 @@ def rehearsal(b: Bench, talk: Talk) -> Verdict:
     turned = np.zeros(6)
     """How far each joint would have turned. A joint that never moved could still be reversed."""
     origin = np.zeros(6)
+    recent: list[tuple[float, Any]] = []
+    """Where the UR3 was in the last moment before the pedal was released."""
+    stood_still = False
     with TeleopSession(config, enable_motion=False) as session:
 
         def tell() -> None:
             open_ = [text for name, text in tasks.items() if name not in done]
             text = "The faint arm shows where the FR5 would be."
+            if stood_still and "Stops" not in done:
+                text = "The UR3 stood still when you released the pedal. Keep it moving, and "
+                text += "release the pedal while it moves."
             if "Every joint" not in done and "Follows" in done:
                 still = [f"J{i + 1}" for i in np.flatnonzero(turned <= FOLLOWED_DEG)]
                 text += f" Still to turn: {', '.join(still)}."
@@ -358,7 +405,7 @@ def rehearsal(b: Bench, talk: Talk) -> Verdict:
                 tell()
 
         def look() -> bool | None:
-            nonlocal began, moved, released, lateness, origin
+            nonlocal began, moved, released, lateness, origin, stood_still
             if problem := session.problem():
                 raise DriverError(problem)
             s = session.control.snapshot()
@@ -371,6 +418,8 @@ def rehearsal(b: Bench, talk: Talk) -> Verdict:
                 talk.result("Fault", "warn", session_live(config, s, 0.0)["why"])
                 session.control.reset_fault()
             if state is State.FOLLOWING:
+                recent[:] = [x for x in recent if x[0] > now - MOVING_S]
+                recent.append((now, np.degrees(s["leader_rad"])))
                 if began is None:
                     began, origin, moved = now, s["follower_deg"].copy(), 0.0
                 away = np.abs(s["follower_deg"] - origin)
@@ -389,7 +438,12 @@ def rehearsal(b: Bench, talk: Talk) -> Verdict:
                 if not s["servo_on"]:
                     if reason in (Reason.RELEASED, Reason.NONE) and moved > FOLLOWED_DEG:
                         took = (now - released) * 1000
-                        note("Stops", f"it would have come to rest within {took:.0f} ms")
+                        (t0, a), (t1, z) = recent[0], recent[-1]
+                        if np.abs(z - a).max() > MOVING_DEG_S * max(t1 - t0, MOVING_S / 2):
+                            note("Stops", f"it would have come to rest within {took:.0f} ms")
+                        elif not stood_still:
+                            stood_still = True
+                            tell()
                     began = released = None
             if reason is Reason.MISALIGNED:
                 note("Refuses", "it did not start while the arms were apart")

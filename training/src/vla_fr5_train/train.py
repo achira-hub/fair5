@@ -16,7 +16,7 @@ from typing import Any
 import yaml
 
 from . import places
-from .prepare import NOTE, prepare_once, read_note
+from .prepare import NOTE, forgotten_in, prepare_once, read_note
 from .progress import MARK, Progress, explain_failure, is_running, read_log
 from .serve import add_note
 
@@ -172,7 +172,7 @@ def start(
     if (dataset / NOTE).is_file():
         if exclude:
             raise ValueError("leave out episodes when you give the recording, not a prepared copy")
-        copy_ = dataset
+        copy_, report = dataset, None
     else:
         copy_ = places.PREPARED / output.name
         if not copy_.exists():
@@ -182,6 +182,12 @@ def start(
             print(report, flush=True)
             if report.errors:
                 return 1
+    if not report and (text := forgotten_in(copy_)):
+        print(
+            f"WARNING  {text} If that is not what you want, start a new run with --name NEW-NAME, "
+            "and with --exclude and all numbers to leave out.",
+            flush=True,
+        )
     check_match(settings, copy_)
     going_on = bool(places.checkpoints(output))
     if not going_on:
@@ -266,6 +272,7 @@ def train(
     checkpoints: int = _CHECKPOINTS,
 ) -> int:
     check_model(with_options(load_settings(config), extra))
+    set_aside_cut_off(output)
     run = command(config, dataset, output, passes, extra, checkpoints)
     if output.exists() and "--resume=true" not in run:
         # Stopped before the first checkpoint. LeRobot refuses to reuse the folder.
@@ -301,6 +308,15 @@ def train(
             said = file.read().decode(errors="replace")
         print(f"\nThe training stopped early.\n{explain_failure(said, code)}", flush=True)
     return code
+
+
+def set_aside_cut_off(output: Path) -> None:
+    """The training was killed while it saved. LeRobot goes on from the checkpoint before, and would
+    later write into this folder again, between what is left in it."""
+    for half in places.cut_off(output):
+        aside = half.with_name(f"cut-off-{half.name}-{int(time.time())}")
+        half.rename(aside)
+        print(f"Checkpoint {int(half.name)} was not finished. Moved it to {aside}.", flush=True)
 
 
 def counting(run: list[str], output: Path) -> dict[str, int]:

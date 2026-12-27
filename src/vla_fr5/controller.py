@@ -42,6 +42,9 @@ REST_INSIDE_DEG = 0.1
 REST_INSIDE_MM = 0.5
 """The FR5 comes to rest this far inside its limits. Its reading trembles a little, and exactly at a
 limit every second press would be refused."""
+MEASURED_OUTSIDE_MM = 5.0
+"""So far the measured tool may be outside the workspace. Every command is inside, and an arm that
+follows is close to one of them. More than this means that it is pressed, sags or is held."""
 
 
 class State(IntEnum):
@@ -61,6 +64,7 @@ class Reason(IntEnum):
     LEADER_GAP = 3
     WORKSPACE = 4
     TOOL_SPEED = 5
+    NOT_WANTED = 6
     # Refused to start.
     MISALIGNED = 10
     TARGET_OUTSIDE = 11
@@ -81,6 +85,7 @@ class Reason(IntEnum):
     QUEUE = 34
     INTERNAL = 35
     SLEPT = 36
+    TOOL_OUTSIDE = 37
 
 
 @dataclass(frozen=True)
@@ -136,6 +141,7 @@ class FollowController:
         self._late: deque[float] = deque()
         self._goal_low, self._goal_high = self.limits.low, self.limits.high
         self._box = self._tool
+        self._fence = self.workspace and self.workspace.larger(MEASURED_OUTSIDE_MM)
 
     def reset(self) -> bool:
         """Leave FAULT. Only while hold-to-run is released, so that a reset cannot start motion."""
@@ -147,6 +153,10 @@ class FollowController:
     def fail(self, reason: Reason) -> None:
         """Report a failure seen outside `step`, such as an error from the FR5's SDK."""
         self.state, self.reason = State.FAULT, reason
+
+    def never_mind(self, reason: Reason) -> None:
+        """The start is called off before the first command. A new press may try again."""
+        self.state, self.reason = State.IDLE, reason
 
     def step(
         self,
@@ -213,6 +223,8 @@ class FollowController:
             problem = self._leader_problem(now, leader)
         if problem is not Reason.NONE:
             return problem
+        if not leader.wanted:
+            return Reason.NOT_WANTED
         if (self.limits.outside(target) & self._active).any():
             return Reason.TARGET_OUTSIDE
         if self.limits.outside(follower.q_deg).any():
@@ -258,6 +270,8 @@ class FollowController:
             self._begin_stop(Reason.SHUTDOWN)
         elif not hold:
             self._begin_stop(Reason.RELEASED)
+        elif not leader.wanted:
+            self._begin_stop(Reason.NOT_WANTED)
         elif np.max(np.abs(target - self._command)) > self._safety.max_leader_gap_deg:
             self._begin_stop(Reason.LEADER_GAP)
         else:
@@ -351,11 +365,19 @@ class FollowController:
             error = np.max(np.abs(self._command - follower.q_deg))
             if not (error <= self._safety.max_tracking_error_deg):
                 return Reason.TRACKING
+            # The tolerance of the joints is wide. With the arm stretched out, 5 degrees are 80 mm.
+            if self._fence and not self._fence.contains(follower.q_deg):
+                return Reason.TOOL_OUTSIDE
         return Reason.NONE
 
-    def problem_before_the_first_command(self, now: float, follower: FollowerSample) -> Reason:
-        """The FR5 has just entered servo mode. It must still stand where the first command is."""
+    def problem_before_the_first_command(
+        self, now: float, leader: LeaderSample, follower: FollowerSample
+    ) -> Reason:
+        """The FR5 has just entered servo mode, which can take long. It must still stand where the
+        first command is, and what it will follow must still be there."""
         problem = self._follower_problem(now, follower, moving=True)
+        if problem is Reason.NONE:
+            problem = self._leader_problem(now, leader)
         if problem is not Reason.NONE:
             return problem
         if follower.queue_len > 0:  # this program has not sent any yet

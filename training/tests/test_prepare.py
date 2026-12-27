@@ -3,6 +3,7 @@ it. So these tests run LeRobot's own input and output steps, also after saving a
 
 import hashlib
 import json
+import shutil
 
 import numpy as np
 import pytest
@@ -15,7 +16,13 @@ from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
 from vla_fr5_train.checks import ACTION, GRIPPER, MIN_RANGE_RAD, STATE, open_dataset
-from vla_fr5_train.prepare import pi05_stats, prepare, read_note
+from vla_fr5_train.prepare import (
+    forgotten_in,
+    pi05_stats,
+    prepare,
+    prepare_once,
+    read_note,
+)
 
 OPEN, CLOSED = 1.0, 0.0
 
@@ -188,6 +195,34 @@ def test_excluded_episodes_are_left_out(recording, pi05, tmp_path):
     assert dataset.meta.total_frames == 70 + 60 + 75
     assert dataset[70]["task"] == "pick"  # episode 2 moved up, with its own instruction
     assert fingerprint(recording) == before
+
+
+def test_episodes_that_were_left_out_on_the_page_are_not_forgotten(recording, pi05, tmp_path):
+    """The recorder's program writes this file. The name is in both programs."""
+    from vla_fr5.episodes import leave_out
+
+    source = tmp_path / "cube"
+    shutil.copytree(recording, source)
+    leave_out(source, [1, 2])
+    report = prepare(pi05, source, tmp_path / "all", [1])
+    assert any("left out the episodes 2," in w for w in report.warnings)
+    report = prepare(pi05, source, tmp_path / "fewer", [1, 2])
+    assert not any("left out" in w for w in report.warnings)
+
+
+def test_a_copy_that_is_used_again_does_not_hide_them_either(recording, pi05, tmp_path):
+    """Somebody marks an episode after the first start. The second start used it without a word."""
+    from vla_fr5.episodes import leave_out
+
+    source, copy = tmp_path / "cube", tmp_path / "copy"
+    shutil.copytree(recording, source)
+    assert not prepare(pi05, source, copy, [1]).errors
+    assert forgotten_in(copy) == ""
+    leave_out(source, [1, 2])
+    assert prepare_once(pi05, source, copy, [1]) is None
+    assert "left out the episodes 2," in forgotten_in(copy)
+    shutil.rmtree(source)  # on the GPU computer there may be only the copy
+    assert forgotten_in(copy) == ""
 
 
 def test_a_damaged_episode_can_be_left_out(make_dataset, pi05, tmp_path):

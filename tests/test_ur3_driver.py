@@ -8,7 +8,7 @@ import pytest
 
 from vla_fr5 import ur3
 from vla_fr5.interfaces import DriverError
-from vla_fr5.ur3 import Ur3Leader
+from vla_fr5.ur3 import Ur3Freedrive, Ur3Leader
 
 
 class Line:
@@ -147,3 +147,62 @@ def test_a_ur3_that_says_nothing_is_reported_soon(monkeypatch, closes):
         with pytest.raises(DriverError, match="does not answer"):
             Ur3Leader("127.0.0.1").connect()
         assert time.monotonic() - began < 1
+
+
+@pytest.mark.parametrize("mode", [1, 3, 5, 6, 7])
+def test_only_the_emergency_stop_counts_as_one(line, monkeypatch, mode):
+    """A protective stop and closed brakes look the same at first: the UR3 no longer runs."""
+    leader = looking(line)
+    monkeypatch.setattr(line, "getSafetyMode", lambda: mode)
+    sample = leader.read()
+    assert (sample.ok, sample.emergency_stop) == (mode == 1, mode in (6, 7))
+
+
+class Loose:
+    """Both connections to a UR3 that is loose. `stiff_after_s`: when it says that it is not."""
+
+    def __init__(self, stiff_after_s=float("inf"), silent=False):
+        self.began, self.stiff_after_s, self.silent = time.monotonic(), stiff_after_s, silent
+        self.stopped = False
+
+    def isConnected(self):
+        return not self.silent
+
+    def getTimestamp(self):
+        return 5.0 if self.silent else time.monotonic()
+
+    def getRobotStatus(self):
+        return 0 if time.monotonic() - self.began > self.stiff_after_s else ur3.HAND_GUIDING_BIT
+
+    def isProgramRunning(self):
+        return True
+
+    def endTeachMode(self):
+        return False  # it refuses
+
+    def stopScript(self):
+        self.stopped = True
+
+
+@pytest.fixture
+def quick(monkeypatch):
+    monkeypatch.setattr(ur3, "CONFIRM_S", 0.3)
+    monkeypatch.setattr(ur3, "SILENT_S", 0.1)
+
+
+@pytest.mark.parametrize(
+    ("line", "why"), [(Loose, "did not confirm"), (lambda: Loose(silent=True), "no longer answers")]
+)
+def test_an_arm_that_may_still_be_loose_is_never_called_locked(quick, line, why):
+    """Both calls came back, and the program said nothing, or even that it had locked itself."""
+    freedrive = Ur3Freedrive("192.0.2.10")
+    freedrive._rc = freedrive._rx = line()
+    with pytest.raises(DriverError, match=f"{why}(?s:.*)KEEP HOLDING IT"):
+        freedrive.end()
+
+
+def test_the_ur3_may_need_a_moment_to_become_stiff(quick):
+    freedrive = Ur3Freedrive("192.0.2.10")
+    freedrive._rc = freedrive._rx = Loose(stiff_after_s=0.15)
+    freedrive.end()
+    assert freedrive._rc.stopped

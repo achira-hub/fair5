@@ -9,7 +9,7 @@ from typing import Any, Literal
 from .. import drivers
 from ..config import Config, ConfigError
 from . import calibration, data, model, motion, safety, setup
-from .setup import Bench
+from .setup import ALL, Bench, joints_of
 from .talk import Talk, Verdict
 
 Field = dict[str, Any]
@@ -50,11 +50,10 @@ class Test:
 
 DAILY = ("Pedal", "Pedal unplugged", "FR5 emergency stop", "UR3 emergency stop")
 """Results of the test "stops" that must be from today before the real FR5 may move."""
-FIRST_SPEED = 10.0
+FIRST_SPEED = 5.0
 """A joint that never moved in a test may not be faster than this in deg/s, whatever is set."""
 STEP_UP = 2.0
 """Then at most so many times faster than what it has passed."""
-ALL = (1, 2, 3, 4, 5, 6)
 
 
 def _number(name: str, label: str, default: float, low: float, high: float, unit="", step=1):
@@ -72,6 +71,7 @@ def _choice(name: str, label: str, default: Any, options: dict[Any, str]) -> Fie
 JOINT = _choice("joint", "Joint", 6, {j: f"J{j}" for j in (6, 5, 4, 3, 2, 1)})
 SPEED = _number("speed", "Speed limit", 5, 1, 60, "deg/s")
 RECORDING: Field = {"name": "folder", "label": "Recording", "kind": "recording"}
+SLOWER = {4: "4 times slower", 2: "2 times slower", 1: "As recorded"}
 ARMS = ("leader", "follower")
 
 TESTS = (
@@ -110,8 +110,9 @@ TESTS = (
         calibration.calibration, uses=("mapping",), needs=("state", "joints"),
         must=tuple(f"J{j}" for j in ALL),
         fields=(
-            {"name": "exact", "label": "The bases are mounted at different angles",
-             "kind": "check", "default": False},
+            {"name": "exact", "kind": "check", "default": False,
+             "label": "The two bases look in different directions (changes only joint 1, and needs "
+             "a fourth pose)"},
         ),
     ),
     Test(
@@ -179,8 +180,8 @@ TESTS = (
         "how far. Begin with J6. Then measure J1, which swings the whole arm.",
         motion.stopping, "FR5", uses=("follower", "inputs", "motion", "safety", "tool"),
         needs=("one_joint", "every_stop"), covers=(1, 6), at_full_speed=True,
-        fields=(JOINT, _number("angle", "Swing by", 20, -60, 60, "deg"),
-                {**SPEED, "default": 10}, _number("times", "Stops", 3, 1, 10)),
+        fields=(JOINT, _number("angle", "Swing by", 20, -60, 60, "deg"), SPEED,
+                _number("times", "Stops", 3, 1, 10)),
     ),
     Test(
         "repeatability", "Movement", "Repeatability",
@@ -190,7 +191,7 @@ TESTS = (
         needs=("follow", "stopping"),  # all joints move at once, as while it follows
         fields=(_number("times", "Rounds", 30, 3, 100),
                 _number("angle", "Turn each joint by", 10, 2, 30, "deg"),
-                {**SPEED, "default": 10},
+                SPEED,
                 _choice("joint", "Joints", 0,
                         {0: "All", **{j: f"Only J{j}" for j in range(1, 7)}})),
     ),
@@ -238,7 +239,8 @@ TESTS = (
         model.answers, uses=("model", "cameras"), first=False, model=True,
         must=("Answers", "Delay"),
         fields=(RECORDING, {"name": "episodes", "label": "Only these episodes", "kind": "text",
-                            "placeholder": "all, or for example 3 17 21", "optional": True}),
+                            "placeholder": "all, or for example 3 17 21", "optional": True},
+                _choice("slower", "Speed of the trials later", 1, SLOWER)),
     ),
     Test(
         "dry_run", "Model", "Dry run of the model",
@@ -255,8 +257,7 @@ TESTS = (
         model=True,
         fields=({"name": "results", "label": "Name for the results", "kind": "new_results"},
                 RECORDING,
-                _choice("slower", "Speed", 4, {4: "4 times slower", 2: "2 times slower",
-                                               1: "As recorded"})),
+                _choice("slower", "Speed", 4, SLOWER)),
     ),
 )  # fmt: skip
 BY_NAME = {test.name: test for test in TESTS}
@@ -305,14 +306,21 @@ def asked(test: Test, config: Config, params: dict[str, Any]) -> tuple[tuple[int
     speed = min(limit, float(params.get("speed", limit))) if test.group == "Movement" else limit
     if test.name == "every_stop":
         return (6,), speed
-    joint = int(params.get("joint", 0) or 0)
-    return (joint,) if joint else config.motion.joints, speed
+    if "joint" not in params:
+        return config.motion.joints, speed
+    return joints_of(int(params["joint"] or 0)), speed
 
 
 def check_allowed(test: Test, b: Bench) -> None:
     """Whether this test may start at all. Called on both sides: in the server and in the job.
     A trained model is only known once it is connected, so `trials` checks that by itself."""
-    if not test.moves or b.panel is not None or b.params.get("dry"):
+    if b.panel is not None:
+        return
+    if test.loose:
+        from ..gate import check_loose
+
+        check_loose(b.config, b.history)
+    if not test.moves or b.params.get("dry"):
         return
     if not b.motion:
         raise ConfigError(

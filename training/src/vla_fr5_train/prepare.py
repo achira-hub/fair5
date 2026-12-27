@@ -15,6 +15,7 @@ from lerobot.datasets.io_utils import write_stats
 from .checks import ACTION, GRIPPER, MIN_RANGE_RAD, STATE, Report, check_dataset, open_dataset
 
 NOTE = Path("meta") / "vla_fr5_training.json"
+LEFT_OUT = Path("meta") / "vla_fr5_left_out.json"
 GROOT_HORIZON = 40  # GR00T N1.7 always predicts 40 steps and uses the first `chunk_size`
 
 
@@ -25,6 +26,10 @@ def prepare(settings: dict[str, Any], source: Path, out: Path, exclude: list[int
     if out.resolve().is_relative_to(source.resolve()):
         raise ValueError("the copy must not be inside the recording")
     report = check_dataset(source, exclude)
+    if text := forgotten(source, exclude):
+        report.warnings.append(
+            f"{text} If that is not what you want, start again with --exclude and these numbers"
+        )
     if report.errors:
         return report
 
@@ -58,6 +63,30 @@ def prepare(settings: dict[str, Any], source: Path, out: Path, exclude: list[int
     (work / NOTE).write_text(json.dumps(note, indent=2) + "\n")
     work.rename(out)
     return report
+
+
+def forgotten(source: Path, exclude: list[int]) -> str:
+    """Episodes that are used, although a person has left them out on the page."""
+    if not (used := sorted(set(left_out(source)) - set(exclude))):
+        return ""
+    numbers = " ".join(map(str, used))
+    return f"on the page, somebody left out the episodes {numbers}, but they are used here."
+
+
+def forgotten_in(copy: Path) -> str:
+    """The same for a copy that was made before. The page may have been used since then."""
+    note = read_note(copy)
+    return forgotten(Path(note.get("source") or copy), note.get("excluded_episodes") or [])
+
+
+def left_out(recording: Path) -> list[int]:
+    """The episodes that a person left out on the page of the recorder. It notes them inside the
+    recording, so that they come along with every copy."""
+    try:
+        noted = json.loads((recording / LEFT_OUT).read_text(encoding="utf-8"))
+        return [int(x) for x in noted["episodes"]]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
 
 
 def prepare_once(

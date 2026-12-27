@@ -12,6 +12,7 @@ from vla_fr5 import config as config_module
 from vla_fr5 import drivers
 from vla_fr5.bench.history import History
 from vla_fr5.config import ConfigError, check_only_ours, load_config
+from vla_fr5.dataset_fields import build_features
 from vla_fr5.dry_run import DryRunFollower, DryRunGripper
 from vla_fr5.fr5 import _load_sdk
 from vla_fr5.interfaces import Gripper
@@ -154,9 +155,20 @@ def test_a_real_ur3_is_not_set_loose_before_its_weight_is_known():
         ("safety.deadline_miss_s=0.06", "at most 0.05"),
         ("safety.max_leader_gap_deg=2", "larger than safety.align_tolerance_deg"),
         ("workspace.min_mm=[0,0,2000]", "below workspace.max_mm"),
-        ("workspace={no_tool: true, tool_offset_mm: [0,0,9]}", "gives the length of a tool"),
+        ("workspace={no_tool: true, tool_offset_mm: [0,0,90]}", "gives the length of a tool"),
         ("model.max_gap_deg=31", "at most 30"),
-        ("dataset.fps=61", "1 to 60"),
+        ("workspace.tool_offset_mm=[0,0,0.15]", "MILLIMETRES"),
+        ("workspace.tool_offset_mm=[0,0,9]", "MILLIMETRES"),
+        ("workspace.tool_offset_mm=[40,0,0]", "third number is missing"),
+        ("workspace.tool_offset_mm=[12,0,0.15]", "MILLIMETRES"),
+        ("workspace.tool_offset_mm=[0.03,0,150]", "MILLIMETRES"),
+        ("workspace.tool_offset_mm=[40,0,3]", "reaches out by only 3 mm"),
+        ("workspace.tool_offset_mm=[0,0,10000]", "the most that this program accepts"),
+        ("workspace.tool_offset_mm=[400,0,400]", "the most that this program accepts"),
+        ("workspace.min_tool_height_mm=0.05", "MILLIMETRES"),
+        ("workspace.min_tool_height_mm=-3000", "cannot even reach"),
+        ("dataset.fps=61", "15 to 60"),
+        ("dataset.fps=14", "15 to 60"),
         ("dataset.max_episode_s=0", "above 0"),
         ("dataset.max_picture_age_s=0.6", "at most 0.5"),
         ("cameras.wrist.fps=0", "must be > 0"),
@@ -326,3 +338,15 @@ def test_an_sdk_with_a_link_to_another_place_is_not_loaded(tmp_path, linked):
     with pytest.raises(ConfigError, match="leads out of the folder of the FR5 SDK"):
         _load_sdk(str(sdk))
     assert str(sdk.resolve()) not in sys.path
+
+
+@pytest.mark.parametrize("name", ["leader", "follower", "command", "gripper"])
+def test_a_camera_never_takes_the_place_of_another_field(tmp_path, name):
+    """Its age would be written over that of the robot, and nobody would see it."""
+    camera = "{driver: mock, width: 64, height: 48, fps: 30, options: {}}"
+    (file := tmp_path / "mine.yaml").write_text(f"cameras: {{{name}: {camera}}}")
+    with pytest.raises(ConfigError, match=f"'{name}' cannot be the name of a camera"):
+        load_config(file)
+    file.write_text(f"cameras: {{{name}_camera: {camera}}}")
+    fields = build_features(load_config(file))
+    assert {f"debug.{name}_age_s", f"debug.{name}_camera_age_s"} <= {*fields}

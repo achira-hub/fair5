@@ -60,11 +60,17 @@ export async function get(path) {
   return data;
 }
 
+// The browser sends its cookie to every port of this computer. So a button needs a second key, which
+// only pages of this very address can read. The program puts it behind the # when it lets us in.
+const KEY = "vla_fr5_key", given = location.hash.match(/^#key=([\w-]+)$/);
+if (given) { localStorage.setItem(KEY, given[1]); history.replaceState(null, "", "#/"); }
+
 // A test goes on only while the tab in which it was started is open. A new name after every reload.
 const TAB = Array.from(crypto.getRandomValues(new Uint32Array(4)), (x) => x.toString(36)).join("");
 
 export async function post(path, body) {
-  const answer = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json", "X-Tab": TAB }, body: JSON.stringify(body || {}) });
+  const answer = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json", "X-Tab": TAB, "X-Key": localStorage.getItem(KEY) || "" }, body: JSON.stringify(body || {}) });
+  if (answer.status === 403) throw new Error("This page may only watch. Open the address from the terminal again.");
   const data = await answer.json();
   if (!answer.ok) throw new Error(data.error || "The program did not understand this.");
   return data;

@@ -24,6 +24,16 @@ LOCAL = PROJECT_ROOT / "config" / "local.yaml"
 """Your own settings. Used if you name no other file, but never with --mock."""
 
 # Hard caps. Deliberately in code, so that raising one is a reviewed change.
+SHORTEST_TOOL_MM = 10.0
+"""No tool is shorter. A smaller number was meant in metres."""
+LONGEST_TOOL_MM = 500.0
+"""More than half of the reach of the FR5. A larger number was meant in another unit, or is a slip
+of the finger."""
+NO_CAMERA = ("leader", "follower", "command", "gripper")
+"""A recording has the fields `debug.leader_age_s` and so on, and one like that for each camera."""
+REACH_MM = 1100.0
+"""More than any FR5 reaches from its base with its flange."""
+SLOWEST_FPS = 15
 CAP_SPEED_DEG_S = 60.0
 CAP_ACCEL_DEG_S2 = 300.0
 CAP_TOOL_SPEED_MM_S = 1000.0
@@ -253,6 +263,37 @@ class WorkspaceConfig:
             "flange. It cannot be negative, because the table would then be protected from the "
             "wrong point",
         )
+        length, out = math.hypot(*self.tool_offset_mm), self.tool_offset_mm[2]
+        _check(
+            all(x == 0 or abs(x) >= 1 for x in self.tool_offset_mm),
+            f"workspace.tool_offset_mm is {list(self.tool_offset_mm)}. Each number is in "
+            "MILLIMETRES, not in metres: 0, or at least 1",
+        )
+        _check(
+            out == 0 or out >= SHORTEST_TOOL_MM,
+            f"workspace.tool_offset_mm gives a tool that reaches out by only {out:g} mm. It is in "
+            "MILLIMETRES. Without the real length, the tool itself is not kept from the table",
+        )
+        _check(
+            length <= LONGEST_TOOL_MM,
+            f"workspace.tool_offset_mm gives a tool of {length:g} mm. It is in MILLIMETRES, and "
+            f"{LONGEST_TOOL_MM:g} is the most that this program accepts. Measure it again",
+        )
+        _check(
+            length == 0 or self.tool_offset_mm[2] > 0,
+            "workspace.tool_offset_mm: the third number is missing, which is how far the tool "
+            "reaches out from the flange",
+        )
+        if (low := self.min_tool_height_mm) is not None:
+            _check(
+                low == 0 or abs(low) >= 1,
+                f"workspace.min_tool_height_mm is {low:g}. It is in MILLIMETRES, not in metres",
+            )
+            _check(
+                abs(low) <= REACH_MM + length,
+                f"workspace.min_tool_height_mm is {low:g} mm. The FR5 cannot even reach that, so "
+                "it would protect nothing. Measure it from the base of the FR5",
+            )
         _check(
             all(a < b for a, b in zip(self.min_mm, self.max_mm, strict=True)),
             "workspace.min_mm must be below workspace.max_mm on every axis",
@@ -286,7 +327,11 @@ class DatasetConfig:
     max_picture_age_s: float
 
     def __post_init__(self) -> None:
-        _check(1 <= self.fps <= 60, "dataset.fps must be 1 to 60")
+        _check(
+            SLOWEST_FPS <= self.fps <= 60,
+            f"dataset.fps must be {SLOWEST_FPS} to 60. With fewer steps, a model could not steer "
+            "the FR5 later, because each of its targets counts for only 0.1 s",
+        )
         _check(self.max_episode_s > 0, "dataset.max_episode_s must be above 0")
         _in_cap("dataset.max_picture_age_s", self.max_picture_age_s, CAP_PICTURE_AGE_S)
 
@@ -314,6 +359,11 @@ class Config:
         )
         for name in self.cameras:
             _check(name.isidentifier(), f"cameras: '{name}' must be a plain name such as 'wrist'")
+            _check(
+                name not in NO_CAMERA,
+                f"cameras: '{name}' cannot be the name of a camera, because the recordings keep "
+                f"the age of the {name} under that name. Call it for example '{name}_camera'",
+            )
         _check(len(self.tasks) > 0, "tasks: list at least one instruction")
         _check(all(t.strip() for t in self.tasks), "tasks: an instruction is empty")
         _check(len(set(self.tasks)) == len(self.tasks), "tasks: an instruction is listed twice")

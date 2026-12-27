@@ -17,7 +17,7 @@ from ..config import Config, ConfigError
 from ..controller import TOOL_SPEED_AIM, Reason, State
 from ..episodes import Episode, Recording
 from ..interfaces import Array, DriverError
-from ..kinematics import flange_pose, identify, skeleton_mm
+from ..kinematics import Workspace, flange_pose, identify, skeleton_mm
 from ..mapping import JointLimits
 from ..messages import explain
 from ..motion_log import Motion, MotionLog
@@ -26,7 +26,7 @@ from ..session import TeleopSession
 from .arms import NAMES, Arms, session_live
 from .paths import Path as Path_
 from .paths import back_and_forth, swinging
-from .setup import Bench
+from .setup import Bench, joints_of
 from .talk import Status, Talk, Verdict
 
 BEFORE = (
@@ -51,12 +51,17 @@ EVEN_S = 0.4
 """At least so long, a swing must keep its top speed. Nobody could release the pedal in time."""
 TURNS_DEG_S = 1.0
 """Joint 6 is really turning if it is faster than this."""
+MOVED_DEG = 0.3
+"""If the FR5 stands so far from where it stood, somebody has moved it in the meantime."""
 REACHED_S = 0.4
 """The mean over this time at the end of a rest is where the FR5 stopped."""
 
 
-def ask_first(b: Bench, talk: Talk, title: str, text: str, ur3: bool = False) -> None:
-    """Every test with motion begins with this. `ur3`: hand-guiding will be switched on."""
+def ask_first(
+    b: Bench, talk: Talk, title: str, text: str, ur3: bool = False, more: tuple[str, ...] = ()
+) -> None:
+    """Every test with motion begins with this. `ur3`: hand-guiding will be switched on. `more`:
+    points for the checklist that only this test has."""
     if not b.motion:
         raise ConfigError("this test moves the FR5, and motion is not enabled")
     note = "This is practice: only the arm on the screen moves. " if b.panel else ""
@@ -64,7 +69,7 @@ def ask_first(b: Bench, talk: Talk, title: str, text: str, ur3: bool = False) ->
         title,
         note + text,
         {"go": "I checked all of this. Start"},
-        checks=(*BEFORE, HOLD) if ur3 else BEFORE,
+        checks=(*BEFORE, *more, *((HOLD,) if ur3 else ())),
     )
     b.still_allowed()
 
@@ -74,6 +79,30 @@ def fr5_now(b: Bench) -> tuple[Array, str]:
     with Arms(b.config, ("fr5",)) as arms:
         assert arms.follower
         return arms.q_deg("fr5"), identify(arms.follower.flange_mm)
+
+
+def height_of_the_tip(config: Config, q_deg: Array, generation: str) -> tuple[str, ...]:
+    """A wrong length of the tool can only be noticed with a ruler, and only before it matters."""
+    box = Workspace.from_config(config.workspace, generation)
+    if not box:
+        return ()
+    what = "flange" if config.workspace.no_tool else "tip of the tool"
+    return (
+        f"I measured it: the {what} is about {box.tool_point(q_deg)[2]:.0f} mm above the base of "
+        "the FR5 now. If not, the length of the tool in the settings is wrong",
+    )
+
+
+def still_there(b: Bench, start: Array) -> None:
+    """The way was checked from where the FR5 stood before the checklist. Somebody may have moved it
+    with its pendant since then, and it would first go back with every joint."""
+    now, _ = fr5_now(b)
+    off = np.abs(now - start)
+    if off.max() > MOVED_DEG:
+        raise ConfigError(
+            f"J{int(off.argmax()) + 1} of the FR5 was moved by {off.max():.1f} degrees after this "
+            "test had looked where it stands. Start the test again"
+        )
 
 
 def possible(config: Config, episode: Episode) -> None:
@@ -168,7 +197,7 @@ def judge_motion(talk: Talk, config: Config, m: Motion | None, joints: list[int]
 def follow(b: Bench, talk: Talk) -> Verdict:
     """The FR5 copies the UR3, with one joint at first."""
     joint = int(b.params.get("joint", 6))
-    joints = tuple(range(1, 7)) if joint == 0 else (joint,)
+    joints = joints_of(joint)
     config = slower(b.config, float(b.params.get("speed", 5)))
     config = replace(config, motion=replace(config.motion, joints=joints))
     what = "all joints" if joint == 0 else f"only joint {joint}"
@@ -220,7 +249,12 @@ def follow(b: Bench, talk: Talk) -> Verdict:
 
 # --- every way to stop ---------------------------------------------------------------------------
 
-UR3_LOST = {Reason.LEADER_STALE, Reason.LEADER_FAULT}
+HOLD_NOW = (
+    "I hold the UR3 now. It becomes loose as soon as I go on, and I let go only when I feel that "
+    "it is stiff again"
+)
+UR3_LOST = {Reason.LEADER_STALE, Reason.LEADER_FAULT, Reason.SHUTDOWN}
+"""The program also ends by itself when hand-guiding is lost, which may be noticed first."""
 FR5_LOST = {Reason.FOLLOWER_STALE, Reason.FOLLOWER_ERROR}
 FR5_STOPPED = {Reason.FOLLOWER_FAULT, Reason.FOLLOWER_NOT_READY} | FR5_LOST
 WAYS: tuple[tuple[str, str, str, set[Reason], str], ...] = (
@@ -246,6 +280,11 @@ WAYS: tuple[tuple[str, str, str, set[Reason], str], ...] = (
 )  # fmt: skip
 """Name of the result, what to do, what must happen, what the program should notice, and how to
 clear it."""
+DOUBTFUL = {"Emergency stop": FR5_STOPPED, "UR3 cable": UR3_LOST - {Reason.LEADER_STALE}}
+"""What the program may notice instead. The FR5 stops as well, but it can have another cause. An
+emergency stop is certain only if the FR5 itself says so."""
+SAYS_SO_S = 1.0
+"""So long the FR5 may need for that, after it has stopped."""
 
 
 def every_stop(b: Bench, talk: Talk) -> Verdict:
@@ -259,7 +298,9 @@ def every_stop(b: Bench, talk: Talk) -> Verdict:
     )  # fmt: skip
     for name, do, text, wanted, clear in WAYS:
         while not (done := _stop_once(b, talk, config, name, do, text, wanted)):
-            pass
+            clear_ = b.how("Clear what stopped the robots, on their pendants",
+                           "Set the arms at the bottom back to normal")  # fmt: skip
+            _wait_until_both_run(b, talk, clear_)
         if clear and done != "skip":
             button, arm = ("Pull cable", name[:3]) if "cable" in name else ("Emergency stop", "FR5")
             again = f'Press "{button}" beside {arm} at the bottom again'
@@ -275,12 +316,14 @@ def _stop_once(
     b: Bench, talk: Talk, config: Config, name: str, do: str, text: str, wanted: set[Reason]
 ) -> str:
     """ "" if it has to be repeated, because something else stopped it."""
-    talk.choose(
-        f"Next: {name[0].lower() + name[1:] if name[:3] not in ('UR3', 'FR5') else name}",
-        "Line up joint 6 of both arms. The UR3 becomes loose when you go on."
-        + b.how("", ' In practice, press "Same pose as FR5" at the bottom.'),
-        {"go": "I hold the UR3. Go on"},
-    )
+    with Arms(b.config) as arms:  # the picture must show how they stand now, not before
+        talk.choose(
+            f"Next: {name[0].lower() + name[1:] if name[:3] not in ('UR3', 'FR5') else name}",
+            "Line up joint 6 of both arms. The UR3 becomes loose when you go on."
+            + b.how("", ' In practice, press "Same pose as FR5" at the bottom.'),
+            {"go": "I hold the UR3. Go on"}, checks=(HOLD_NOW,),
+            meanwhile=lambda: talk.live(**arms.live()),
+        )  # fmt: skip
     b.still_allowed()
     last: list[np.void] = []
 
@@ -310,6 +353,8 @@ def _stop_once(
         return None
 
     skip = {"skip": "Skip this one"}
+    certain = False
+    """The FR5 itself says that its emergency stop was pressed."""
     with TeleopSession(config, enable_motion=True) as session:
         tip = b.how("", ' In practice, "Keep it held" and "Move by itself" leave a hand free.')
         talk.now(
@@ -325,6 +370,11 @@ def _stop_once(
                 {"nothing": "I did it, and the FR5 went on", **skip},
             )  # fmt: skip
             answer = talk.wait(lambda: ended(session), every_s=0.004)
+            until = time.monotonic() + SAYS_SO_S * (name == "Emergency stop" and answer in wanted)
+            while not certain and time.monotonic() < until:
+                s = fresh(session)
+                certain = s is not None and bool(s["emergency_stop"])
+                time.sleep(0.01)
         else:  # the program ends in the middle of the movement, as if you had pressed Stop
             answer = None
     if answer == "skip":
@@ -338,15 +388,27 @@ def _stop_once(
                       JointLimits.from_config(config.limits), 3.0)  # fmt: skip
         talk.say(f"{name}: something else stopped it. {why} Try again.")
         return ""
+    noticed = answer.name.lower().replace("_", " ") if do else ""  # type: ignore[union-attr]
+    text, other = "", {}
+    if not do:
+        text = "The program ended by itself while the pedal was held, as the Stop button does, or "
+        text += "closing this page."
+    elif answer in DOUBTFUL.get(name, ()) and not certain:
+        text = (
+            f'The program noticed "{noticed}", which can also have another cause. Did you really '
+        )
+        text += f"do this: {do[0].lower() + do[1:]}?"
+        other = {"other": "I did something else"}
     still = talk.choose(
-        "Does the FR5 stand still now, and did it stop within a moment?",
-        "" if do else "The program ended by itself while the pedal was held, as the Stop button "
-        "does, or closing this page.",
-        {"yes": "Yes, at once", "no": "No, it went on"},
+        "Does the FR5 stand still now, and did it stop within a moment?", text,
+        {"yes": "Yes, at once", "no": "No, it went on", **other},
     )  # fmt: skip
+    if still == "other":
+        talk.say(f"{name}: something else stopped it. Try again.")
+        return ""
     if still == "yes":
-        noticed = f"noticed as {answer.name.lower().replace('_', ' ')}. " if do else ""  # type: ignore[union-attr]
-        talk.result(name, "ok", f"{noticed}The FR5 stood still at once")
+        text = f"noticed as {'emergency stop' if certain else noticed}. " if do else ""
+        talk.result(name, "ok", f"{text}The FR5 stood still at once")
     else:
         talk.result(name, "fail", "it went on. Do not let it move again before this is clear")
     return "done"
@@ -422,7 +484,10 @@ def one_joint(b: Bench, talk: Talk) -> Verdict:
         way_of_the_hand(path.episode, generation)
         + f"At most {speed:g} degrees a second, for {path.episode.duration_s:.0f} seconds. It "
         "moves only while you hold the pedal.",
+        more=height_of_the_tip(config, start, generation),
     )  # fmt: skip
+    still_there(b, start)
+    config = replace(config, motion=replace(config.motion, joints=(joint,)))  # the others hold
     talk.now(
         f"Hold the pedal: joint {joint} turns by {angle:+g} degrees and back",
         "Release the pedal at the first surprise. The movement goes on with the next press.",
@@ -468,7 +533,7 @@ def _curve(result: Played, episode: Episode, joint: int) -> dict:
 
 def stopping(b: Bench, talk: Talk) -> Verdict:
     joint, angle = int(b.params.get("joint", 6)), float(b.params.get("angle", 20))
-    config = slower(b.config, float(b.params.get("speed", 10)))
+    config = slower(b.config, float(b.params.get("speed", 5)))
     wanted = int(b.params.get("times", 3))
     start, generation = fr5_now(b)
     m = config.motion
@@ -480,6 +545,8 @@ def stopping(b: Bench, talk: Talk) -> Verdict:
         + f"At {top:.3g} degrees a second. You release the pedal {wanted} times "
         "while it turns. The program measures how far the FR5 still goes.",
     )  # fmt: skip
+    still_there(b, start)
+    config = replace(config, motion=replace(config.motion, joints=(joint,)))  # the others hold
     stops_: list[Stop] = []
     watch = StopWatch(joint - 1, generation, FAST_SHARE * top, stops_.append)
 
@@ -620,7 +687,7 @@ class StopWatch:
 def repeatability(b: Bench, talk: Talk) -> Verdict:
     """The same two poses many times. How far apart are the places where the FR5 stops?"""
     times, angle = int(b.params.get("times", 30)), float(b.params.get("angle", 10))
-    config = slower(b.config, float(b.params.get("speed", 10)))
+    config = slower(b.config, float(b.params.get("speed", 5)))
     start, generation = fr5_now(b)
     m = config.motion
     away = safest_way(config, start, angle, int(b.params.get("joint", 0)), generation)
@@ -630,10 +697,12 @@ def repeatability(b: Bench, talk: Talk) -> Verdict:
     ask_first(
         b, talk, f"The FR5 will go to a second pose and back, {times} times",
         way_of_the_hand(path.episode, generation)
-        + f"From where it stands now, it turns by these degrees: {turns}. That takes "
+        + f"At most {m.max_speed_deg_s:g} degrees a second. "
+        f"From where it stands now, it turns by these degrees: {turns}. That takes "
         f"{path.episode.duration_s / 60:.1f} minutes, while you hold the pedal. You may release it "
         "in between.",
     )  # fmt: skip
+    still_there(b, start)
     talk.now(
         "Hold the pedal until it is finished",
         "You can rest: release the pedal, and press it again to go on.",

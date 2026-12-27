@@ -63,6 +63,17 @@ def test_an_fr5_that_moves_or_works_for_somebody_else_is_busy(robot, follower, f
     assert sample(robot, follower, **fields).busy
 
 
+@pytest.mark.parametrize(
+    ("field", "emergency", "input_"),
+    [("EmergencyStop", True, False), ("safety_stop0_state", False, True),
+     ("safety_stop1_state", False, True)],
+)  # fmt: skip
+def test_a_door_is_no_emergency_stop(robot, follower, field, emergency, input_):
+    """Both stop the program. But only one of them shows that the emergency stop works."""
+    now = sample(robot, follower, **{field: 1})
+    assert (now.emergency_stop, now.safety_stop, now.has_fault) == (emergency, input_, True)
+
+
 @pytest.mark.parametrize("state", [100, -1])
 def test_an_upgrade_that_has_ended_does_not_refuse_every_start(robot, follower, state):
     """The SDK itself waits while the state is above 0 and below 100."""
@@ -108,8 +119,20 @@ def test_a_speed_that_is_no_number_is_not_standing_still(robot, follower, joint)
     assert sample(robot, follower, actual_qd=speeds).busy
 
 
+@pytest.mark.parametrize("firmware", ["V3.6.5", "V3.7.5", "V3.9.5", "V3.9.5-rc1", "V4.0.2"])
+def test_nobody_is_told_to_fetch_an_sdk_that_would_not_work_either(robot, firmware):
+    follower = (
+        robot.follower() if hasattr(robot, "follower") else fr5.Fr5Follower("127.1", str(SDK))
+    )
+    robot.firmware = firmware
+    with pytest.raises(DriverError, match=r"knows only 3\.7\.6 to 3\.9\.4") as e:
+        follower.connect()
+    follower.close()
+    assert "fetch" not in str(e.value) and "Do not update" in str(e.value)
+
+
 @pytest.mark.parametrize(
-    "firmware", ["V3.8.1", "V3.7.8", "V3.8.4", "V3.9.5", "V3.8.4-1", "V3.9.5-rc1"]
+    "firmware", ["V3.8.1", "V3.7.8", "V3.8.4", "V3.9.4", "V3.8.4-1", "V3.9.4-rc1"]
 )
 def test_the_firmware_must_be_exactly_that_of_the_sdk(robot, firmware):
     """Between 3.8.1 and 3.8.3, ServoJ got one more value."""
@@ -170,3 +193,20 @@ def test_a_command_that_got_no_answer_is_thrown_away():
         server.settimeout(0.1)
         with pytest.raises(TimeoutError):  # and it was not sent a second time
             server.accept()
+
+
+def test_a_position_is_never_sent_twice_because_its_answer_was_lost(robot, follower):
+    """Python's own transport asks again. The FR5 had carried out the first one already."""
+    follower.servo_start(0.008)
+    robot.lose_the_answer_to = ["ServoJ"]
+    with pytest.raises(DriverError, match="no answer"):
+        follower.servo_send(np.array([0, -90, 90, -90, -90, 0.0]))
+    assert robot.calls.count("ServoJ") == 1
+
+
+@pytest.mark.parametrize("name", ["StopMotion", "ServoMoveEnd"])
+def test_a_stop_is_sent_again_if_its_answer_was_lost(robot, follower, name):
+    follower.servo_start(0.008)
+    robot.lose_the_answer_to = [name]
+    follower.stop() if name == "StopMotion" else follower.servo_end()
+    assert robot.calls.count(name) == 2

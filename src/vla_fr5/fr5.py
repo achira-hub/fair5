@@ -46,6 +46,7 @@ CONNECT_TIMEOUT_S = 2.0
 FIRST_STATUS_TIMEOUT_S = 3.0
 USUAL_GAP_S = 0.03
 """The FR5 sends every 8 ms. After a longer gap, a packet may be older than its arrival."""
+FIRST_KNOWN = (3, 7, 6)
 OTHER_STATUS_FORMAT = (3, 9, 5)
 """From this firmware on, the SDK reads another port in another format, which is not tested here."""
 STOPPED = 1
@@ -67,6 +68,9 @@ class _Transport(xmlrpc.client.Transport):
     """Adds a time limit, and reports network trouble at once."""
 
     timeout_s = 2.0
+    only_once = False
+    """Python's own transport asks again if the connection breaks. The FR5 may have carried out the
+    first call by then: only its answer was lost. A position must never arrive twice like that."""
 
     def make_connection(self, host: Any) -> http.client.HTTPConnection:
         if self._connection and self._connection[0] == host and self._connection[1]:
@@ -89,6 +93,8 @@ class _Transport(xmlrpc.client.Transport):
 
     def request(self, *args: Any, **kwargs: Any) -> Any:
         try:
+            if self.only_once:
+                return self.single_request(*args, **kwargs)
             return super().request(*args, **kwargs)
         except (OSError, http.client.HTTPException) as e:
             raise DriverError(f"no answer from the FR5: {e!r}") from e
@@ -277,15 +283,18 @@ class Fr5Follower(Follower):
             f"{model}, firmware {firmware}, control box {control_box}, SDK for {made_for}"
         )
         log.info("FR5 %s", self._details)
+        if not FIRST_KNOWN <= _version(firmware) < OTHER_STATUS_FORMAT:
+            first, last = ".".join(map(str, FIRST_KNOWN)), "3.9.4"
+            raise DriverError(
+                f"its firmware is {firmware}, and this program knows only {first} to {last}. Other "
+                "versions use other commands and another status. Do not update or downgrade "
+                "anything. Send this text to whoever looks after this program"
+            )
         if _version(firmware) != _version(made_for):
             raise DriverError(
                 f"its firmware is {firmware} but the SDK is for {made_for}. Commands and status "
                 "packets differ between versions. Run: sim/fetch.sh "
                 + ".".join(str(x) for x in _version(firmware))
-            )
-        if _version(firmware) >= OTHER_STATUS_FORMAT:
-            raise DriverError(
-                f"firmware {firmware} reports its status in a format not supported yet"
             )
 
     def details(self) -> str:
@@ -348,7 +357,8 @@ class Fr5Follower(Follower):
             ready=p.rbtEnableState == 1 and p.robot_state != ROBOT_STATE_DRAG,
             fault_main=p.main_code,
             fault_sub=p.sub_code,
-            emergency_stop=bool(p.EmergencyStop or p.safety_stop0_state or p.safety_stop1_state),
+            emergency_stop=bool(p.EmergencyStop),
+            safety_stop=bool(p.safety_stop0_state or p.safety_stop1_state),
             collision=bool(p.collisionState),
             queue_len=p.mc_queue_len,
             busy=p.robot_state != STOPPED
@@ -376,7 +386,11 @@ class Fr5Follower(Follower):
 
     def servo_send(self, q_deg: Array) -> None:
         # cmdT must equal the real sending period. A wrong value makes the arm start and stop.
-        self._ask("ServoJ", q_deg.tolist(), [0.0] * 4, cmdT=self._period_s)
+        self._transport.only_once = True
+        try:
+            self._ask("ServoJ", q_deg.tolist(), [0.0] * 4, cmdT=self._period_s)
+        finally:
+            self._transport.only_once = False
 
     def servo_end(self) -> None:
         self._transport.timeout_s = _Transport.timeout_s

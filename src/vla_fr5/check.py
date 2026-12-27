@@ -26,11 +26,13 @@ from .interfaces import (
     DriverError,
     Follower,
     FollowerSample,
+    Leader,
     LeaderSample,
 )
 from .kinematics import identify
 from .mapping import JointLimits, JointMapping
 from .pedal import read_pedal
+from .ur3 import NOT_RUNNING
 
 OK, WARNING, FAILED = " ok ", "warn", "FAIL"
 CAMERA_TEST_S = 2.0
@@ -157,6 +159,8 @@ def run_check(
         limits = JointLimits.from_config(config.limits)
         if isinstance(ur3.last, LeaderSample):
             _leader_state(report, ur3.last)
+        if leader and not drivers.is_mock(config.leader.driver):
+            _leader_weight(report, leader, config)
         if follower and isinstance(fr5.last, FollowerSample):
             _follower_state(report, fr5.last)
             limits = _fr5_details(report, follower, config, limits)
@@ -216,17 +220,29 @@ def _leader_state(report: Report, sample: LeaderSample) -> None:
     if sample.ok:
         report.add("UR3 state", OK, "running")
     else:
-        report.add(
-            "UR3 state",
-            FAILED,
-            "not running. On its pendant: switch it on, release the brakes, and look for a "
-            "protective or emergency stop.",
-        )
+        report.add("UR3 state", FAILED, NOT_RUNNING)
+
+
+def _leader_weight(report: Report, leader: Leader, config: Config) -> None:
+    """With a wrong weight, the UR3 sinks or rises as soon as it is loose. The program tells it the
+    weight in the settings then, so that one has to be right."""
+    own, ours = leader.payload_kg(), config.leader.payload_kg
+    if ours is None:
+        text = "leader.payload_kg is not set. Without it, the UR3 cannot be made loose"
+        report.add("UR3 weight", WARNING, text)
+    elif own is None:
+        text = f"it does not tell the weight that it expects. The settings say {ours:g} kg"
+        report.add("UR3 weight", WARNING, f"{text}. Compare that with its pendant")
+    elif problem := drivers.weight_problem(own, ours):
+        report.add("UR3 weight", FAILED, problem)
+    else:
+        report.add("UR3 weight", OK, f"{own:g} kg, as in the settings")
 
 
 def _follower_state(report: Report, s: FollowerSample) -> None:
     if s.has_fault:
         stop = ", emergency stop" * s.emergency_stop + ", collision" * s.collision
+        stop += ", stop at a safety input" * s.safety_stop
         text = f"fault {s.fault_main}/{s.fault_sub}{stop}. Clear it on the pendant."
         report.add("FR5 state", FAILED, text)
     elif s.queue_len > 0:
@@ -273,11 +289,17 @@ def _camera(report: Report, name: str, camera: Camera, config: Config) -> None:
     wanted = config.cameras[name]
     try:
         first = read_picture(camera)
-        frames = [first]
+        frames, same = [first], 0
         while frames[-1].t - first.t < CAMERA_TEST_S:
             frames.append(read_picture(camera))
+            # A live sensor is never without noise.
+            same += np.array_equal(frames[-1].image, frames[-2].image)
     except DriverError as e:
         report.add(f"camera {name}", FAILED, str(e))
+        return
+    if same >= (len(frames) - 1) / 2:
+        text = f"it repeats the same picture: {same} of {len(frames) - 1} were not new. Unplug it, "
+        report.add(f"camera {name}", FAILED, f"{text}and plug it in again")
         return
     height, width = first.image.shape[:2]
     rate = (len(frames) - 1) / (frames[-1].t - first.t)

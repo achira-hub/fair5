@@ -1,5 +1,6 @@
 """Comparing the trials of models, and the start pose that a trial should begin with."""
 
+import functools
 import json
 
 import numpy as np
@@ -123,6 +124,25 @@ def test_other_settings_are_named(tmp_path):
     assert "WARNING: the speed limit changed between these trials" in report([b])
 
 
+def test_any_other_setting_makes_a_comparison_unfair(tmp_path):
+    a, b = trials(tmp_path / "a", 12, 0), trials(tmp_path / "b", 1, 11)
+    both = {"motion": {"max_speed_deg_s": 10, "max_accel_deg_s2": 50}, "model": {"options": {}}}
+    for folder, accel in ((a, 50), (b, 80)):
+        both["motion"]["max_accel_deg_s2"] = accel
+        lines = [
+            json.loads(x) | {"settings": both} for x in (folder / RESULTS).read_text().splitlines()
+        ]
+        (folder / RESULTS).write_text("".join(json.dumps(x) + "\n" for x in lines))
+    assert "motion.max_accel_deg_s2 changed between their trials" in report([a, b])
+
+
+def test_trials_that_cannot_be_read_are_named(tmp_path):
+    a = trials(tmp_path / "a", 2, 1)
+    with open(a / RESULTS, "a") as file:
+        file.write('{"trial": 5, "ta\n{"trial": 6}\n')
+    assert "a: 2 trials in trials.jsonl cannot be read" in report([a])
+
+
 def test_damaged_and_uncounted_lines(tmp_path):
     a = trials(tmp_path / "a", 2, 1)
     with open(a / RESULTS, "a") as file:
@@ -228,6 +248,47 @@ def test_equal_models_seldom_get_a_winner(models, tasks):
         ]  # fmt: skip
         wrong += any("is better than" in text for text in compared(ranked(groups)))
     assert wrong / 300 < 0.07  # 5%, and room for the chance in 300 comparisons
+
+
+def test_looking_after_every_single_trial_stays_below_5_percent():
+    """No chance in here: every way in which up to 100 trials with each of two equal models can go,
+    with its probability. The two take turns."""
+
+    @functools.cache
+    def group(name, good, n):
+        return Group(name, [
+            {"success": i < good, "task": "t", "model": name, "slower": 1} for i in range(n)
+        ])  # fmt: skip
+
+    def wins(i, n, j, m):
+        return "a is better" in judge(group("a", i, n), group("b", j, m))
+
+    def edges(n, m, before):
+        """For every number of successes of one model: up to how many of the other it wins."""
+        found = []
+        for i in range(n + 1):
+            j = min(m, before[min(i, len(before) - 1)]) if before else -1
+            while j < m and wins(i, n, j + 1, m):
+                j += 1
+            while j >= 0 and not wins(i, n, j, m):
+                j -= 1
+            found.append(j)
+        return found
+
+    open_, first, second = np.ones((1, 1)), [], []
+    for k in range(1, 201):
+        n, m = (k + 1) // 2, k // 2
+        after = np.zeros((n + 1, m + 1))
+        after[: open_.shape[0], : open_.shape[1]] += open_ / 2
+        after[-open_.shape[0] :, -open_.shape[1] :] += open_ / 2
+        open_ = after
+        if m >= 10:
+            first, second = edges(n, m, first), edges(m, n, second)
+            for i, j in enumerate(first):
+                open_[i, : j + 1] = 0
+            for j, i in enumerate(second):
+                open_[: i + 1, j] = 0
+    assert 0.03 < 1 - open_.sum() < 0.05
 
 
 @pytest.mark.parametrize("share", [0.5, 0.8])

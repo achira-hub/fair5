@@ -165,7 +165,7 @@ rsync -a datasets/cube YOU@GPU-COMPUTER:vla/recordings/
 ./vla train groot recordings/cube
 ```
 
-To leave out episodes, add for example `--exclude 3 17`. Use the same ones for both models.
+To leave out episodes, add for example `--exclude 3 17`. Use the same ones for both models. The ticks of the page come along inside the recording, so `./vla train` warns you if you forget one of them.
 
 The command checks the recording, prepares it, finds the batch size that fits on the GPU, trains, and tests the result.
 
@@ -218,7 +218,7 @@ rsync -a YOU@GPU-COMPUTER:vla/runs/pi05-cube/new-episode.png .
 ./vla serve pi05-cube
 ```
 
-Its output shows a ready `ssh` command. **On the ROBOT computer**, start that command in a second terminal and leave it open. It prints nothing, and that is right. **If it prints an error or ends, there is no connection.** Do not go on then: another program could answer in place of your model. The command is a new one each time you start `serve`.
+Its output shows a ready `ssh` command. **On the ROBOT computer**, start that command in a second terminal and leave it open. It prints nothing, and that is right. **If it prints an error or ends, there is no connection.** Give the whole command again, together with the part before `ssh`. That part makes the folder `~/.vla-fr5`, which only you can enter. The model is reached through a file in it, so no other user of this computer can answer in its place. The command is a new one each time you start `serve`.
 
 Wait until the output on the GPU computer says `Policy server ready`. Then test the model **on the ROBOT computer**. Nothing moves. On the page, open **Answers of the model**. Choose the recording. Under **Only these episodes**, enter those that `./vla status pi05-cube` names, because the model has never seen them.
 
@@ -227,7 +227,9 @@ Wait until the output on the GPU computer says `Policy server ready`. Then test 
 | Problem | Do this |
 |---|---|
 | `No model answers` | Is `Policy server ready` there? Does the `ssh` command still run, and is it the one from this start of `serve`? |
-| `ssh` says `cannot listen to port` or `Address already in use` | An older `ssh` command still runs. Close it, then start the new one |
+| `ssh` says `cannot bind to path` or `cannot listen to path` | The folder is missing. Give the whole command, together with `mkdir` before it |
+| The folder `is open to other users` | Give the `chmod` command that the message names |
+| It worked with an older version of this program | On the page **Settings**, the address of the model must be `private`. With any other address, the real FR5 does not move |
 | `TOO SLOW` | See [If answers are slow](#if-answers-are-slow) |
 | `NOT USABLE` | The result in step 5 was good? Then compare camera names, sizes and places with those of the recording |
 
@@ -257,8 +259,8 @@ Wait until the output on the GPU computer says `Policy server ready`. Then test 
 Start the page with `uv run vla-fr5 web --enable-motion`, and open **Trials**. Give the results a name, for example `pi05-cube`. Choose the recording, and begin with **4 times slower**.
 
 1. Bring the FR5 to the start pose, and place the objects.
-2. Press **Start the model**, then hold the pedal. The model moves the FR5.
-3. **Release the pedal to stop it.** That works at any time.
+2. Press **Start the model**, then hold the pedal. If you hold it already, release it first: every trial needs a new press. The model moves the FR5.
+3. **Release the pedal to stop it.** That works at any time. The FR5 also stops when the trial ends, although you still hold the pedal.
 4. The page asks whether it did the task.
 
 When it looks safe, choose a higher speed.
@@ -302,7 +304,7 @@ pi0.5 must answer within 0.75 s, and GR00T within 0.19 s, network included. Try 
    ```
 
 2. **Send smaller pictures.** In `config/local.yaml`, add `model: {options: {jpeg_quality: 90}}`.
-3. **Go slower.** Choose **2 times slower** for the trials.
+3. **Go slower.** Choose **2 times slower** in the test **Answers of the model**, and the same or a slower speed in the trials. A model that answered in time only at a lower speed is refused at a higher one.
 
 ## All commands on one page
 

@@ -21,7 +21,7 @@ from ..mapping import JointLimits
 from ..practice import Panel, with_screen_pedal
 from ..record import Screen, run_record
 from ..recorder import DISCARD, NO, QUIT, START_STOP, YES, Moment, Recorder, Stage
-from ..replay import Played, ReplayError, play, why_not
+from ..replay import Played, ReplayError, fastest_deg_s, play, why_not
 from ..validate import check_numbers, check_pictures, measure_lag, pictures
 from .arms import Arms, session_live
 from .motion import ask_first, fr5_now
@@ -148,7 +148,8 @@ def test_recording(b: Bench, talk: Talk) -> Verdict:
     folder = b.recordings / f"test-{datetime.now():%Y%m%d-%H%M%S}"
     ask_first(
         b, talk, "You will record one test episode of about 15 seconds",
-        "The FR5 copies the UR3, which becomes loose at once, so hold it.", ur3=True,
+        f"At most {b.config.motion.max_speed_deg_s:g} degrees a second. The FR5 copies the UR3. "
+        "The UR3 becomes loose at once, so hold it.", ur3=True,
     )  # fmt: skip
     if not _record(
         b, talk, folder, True,
@@ -277,6 +278,7 @@ def replay(b: Bench, talk: Talk) -> Verdict:
     if not dry:
         ask_first(
             b, talk, f"The FR5 will repeat episode {number} at {speed:.0%} of its speed",
+            f"At most {fastest_deg_s(episode).max() * speed:.3g} degrees a second. "
             "It repeats angles and sees nothing. Put the objects where they were, or clear the "
             "table. The gripper must be empty: it JUMPS to its recorded position when the FR5 "
             "begins to follow.",
