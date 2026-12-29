@@ -79,6 +79,7 @@ class ControlLoop:
         limits: JointLimits | None = None,
         generation: str = DEFAULT_GENERATION,
         held_too_early: Callable[[float], bool] = lambda _: False,
+        watched: Callable[[float], bool] = lambda _: True,
         slept: Callable[[], float] | None = None,
     ) -> None:
         self.controller = FollowController(config, limits, generation)
@@ -88,7 +89,7 @@ class ControlLoop:
         self._slept = slept or SleepWatch().slept
         self._leader, self._follower = leader, follower
         self._read_hold, self._publish = read_hold, publish
-        self._held_too_early = held_too_early
+        self._held_too_early, self._watched = held_too_early, watched
         self._dry_run, self._clock, self._wait = dry_run, clock, wait
         self._in_servo = False
         self.leaving = False
@@ -129,8 +130,8 @@ class ControlLoop:
                 now = self._clock()
                 if now - started > self._hard_s:  # it hung while it read the robots
                     lateness = max(lateness, now - started)
-                hold = self._hold(now)
-                out = self.controller.step(now, leader, follower, hold, lateness, stop)
+                hold, watched = self._hold(now), self._watched(now)
+                out = self.controller.step(now, leader, follower, hold, lateness, stop, watched)
                 entering = out.servo_on and not self._in_servo
                 out = self._carry_out(out, now, leader, should_stop)
                 self._leader.set_following(self.controller.state is State.FOLLOWING)
@@ -221,6 +222,12 @@ class ControlLoop:
                     return self._never_mind(out, Reason.NOT_WANTED)
                 if not self._hold(self._clock()):
                     return self._never_mind(out, Reason.RELEASED)
+                if not self._watched(self._clock()):
+                    return self._never_mind(out, Reason.NOT_WATCHED)
+                # The hand may have gone on. What was allowed to start may be far away by now.
+                out, refusal = self.controller.may_still_start(out, leader, follower)
+                if refusal is not Reason.NONE:
+                    return self._never_mind(out, refusal)
             elif self._clock() - now > self._hard_s:
                 # It hung after it had looked at the clock. This position is old, and the FR5 may
                 # stand somewhere else by now.

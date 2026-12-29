@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 CONFIGS = Path(__file__).parents[2] / "configs"
 RUNS = Path("runs")
 PREPARED = Path("prepared")
+CUT_OFF = "cut-off-"
+"""So begins the name of a checkpoint that `./vla train` has set aside. It is only half of one."""
 
 
 def find_config(name: str) -> Path:
@@ -57,11 +60,35 @@ def _whole(model: Path) -> None:
     """Somebody may give the path of any folder, also of one that was still being written."""
     folder = model.resolve()
     folder = folder.parent if folder.name == "pretrained_model" else folder
+    half = folder.name.startswith(CUT_OFF)
     if folder.parent.name == "checkpoints" and folder in cut_off(folder.parent.parent):
+        half = True
+    if half or not _all_weights(model):
         raise FileNotFoundError(
-            f"{folder} is not complete: the training was stopped while it was written, or its link "
-            "`last` is missing. Use an older checkpoint, or copy the whole folder of the run again"
+            f"{folder} is not complete: the training was stopped while it was written, it was not "
+            "copied to the end, or its link `last` is missing. Use an older checkpoint, or copy "
+            "the whole folder of the run again"
         )
+
+
+def _all_weights(model: Path) -> bool:
+    """A file of weights begins with a list of what is in it. So it shows whether its end is
+    missing."""
+    files = list(model.glob("*.safetensors"))
+    return bool(files) and all(map(_is_whole, files))
+
+
+def _is_whole(file: Path) -> bool:
+    try:
+        with file.open("rb") as f:
+            size = int.from_bytes(f.read(8), "little")
+            if not 2 <= size <= file.stat().st_size - 8:
+                return False
+            parts = json.loads(f.read(size))
+        ends = [p["data_offsets"][1] for name, p in parts.items() if name != "__metadata__"]
+        return file.stat().st_size == 8 + size + max(ends, default=0)
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return False
 
 
 def checkpoints(run: Path) -> list[Path]:
@@ -70,7 +97,9 @@ def checkpoints(run: Path) -> list[Path]:
     return [
         c
         for c in _saved(run)
-        if int(c.name) <= end and (c / "pretrained_model" / "config.json").is_file()
+        if int(c.name) <= end
+        and (c / "pretrained_model" / "config.json").is_file()
+        and _all_weights(c / "pretrained_model")
     ]
 
 
@@ -92,7 +121,13 @@ def _last_step(run: Path) -> float:
     if last.is_symlink():
         name = last.resolve().name
         return int(name) if name.isdigit() else -1
-    return float("inf") if last.is_dir() else -1  # a copy of the run may hold a folder instead
+    if not last.is_dir():
+        return -1
+    # Some programs copy the folder in place of the link. It still says after which step it is.
+    try:
+        return int(json.loads((last / "training_state" / "training_step.json").read_text())["step"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return float("inf")  # nobody knows. Whether the weights are complete still counts
 
 
 def all_runs() -> list[str]:

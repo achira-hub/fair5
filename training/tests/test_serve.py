@@ -11,6 +11,8 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
+from safetensors.torch import save_file
 from vla_fr5.dataset_fields import JOINT_NAMES as ROBOT_JOINT_NAMES
 from vla_fr5.dataset_fields import units
 from vla_fr5.remote_model import LeRobotModel
@@ -65,6 +67,7 @@ def test_only_this_computer_can_reach_the_server_by_default(tmp_path, recording)
     model = tmp_path / "last" / "pretrained_model"
     model.mkdir(parents=True)
     (model / "config.json").write_text("{}")
+    save_file({"w": torch.zeros(2)}, model / "model.safetensors")
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(serve, "serve", lambda *args: seen.update(args=args) or 0)
         assert cli.main(["serve", str(tmp_path / "last")]) == 0

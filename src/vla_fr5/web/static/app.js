@@ -24,7 +24,7 @@ function listen() {
 
 function receive(m) {
   if (m.test !== undefined) {
-    app.run = m.test && { test: m.test, dry: m.dry, log: [], results: new Map(), now: null, live: {}, pictures: {}, done: null };
+    app.run = m.test && { test: m.test, id: m.run, dry: m.dry, log: [], results: new Map(), now: null, live: {}, pictures: {}, done: null };
     if (app.run && route()[0] === "test" && route()[1] === m.test) show();
     refresh();
   }
@@ -229,7 +229,7 @@ function runView(t, run) {
   };
   const press = (n, key, ticks) => {
     buttons.forEach((b) => { b.disabled = true; });
-    post("/api/press", { id: n.id, key, checked: ticks.filter((x) => x.box.checked).length }).catch(() => {});
+    post("/api/press", { run: run.id, id: n.id, key, checked: ticks.filter((x) => x.box.checked).length }).catch(() => {});
     setTimeout(() => { if (run.now === n && !run.done) instruct(); }, 2500); // it was not taken
   };
   const list = () => { results.hidden = !run.results.size; results.replaceChildren(h("h2", {}, "Results so far"), resultList([...run.results.values()])); };

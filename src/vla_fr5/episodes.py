@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import tempfile
@@ -158,8 +157,18 @@ def identity(root: Path) -> str:
 def left_out(root: Path) -> list[int]:
     """The episodes of this recording that a person left out on the page. They are noted inside it,
     so that they come along when it is copied to the training computer."""
-    with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
-        return json.loads((root / LEFT_OUT).read_text(encoding="utf-8"))["episodes"]
+    if (file := root / LEFT_OUT).exists():
+        try:
+            numbers = json.loads(file.read_text(encoding="utf-8"))["episodes"]
+            if not isinstance(numbers, list):  # a text would give one number for each letter
+                raise TypeError("it has no list of episodes")
+            return [int(n) for n in numbers]
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            # An empty list would mean that every episode is good, and the next tick would save it.
+            raise StoreError(
+                f"{file} cannot be read ({e}). It says which episodes somebody left out. Correct "
+                "it, or delete it and tick them again"
+            ) from e
     own = report_folder(root) / LEFT_OUT_BEFORE  # beside it, where they were noted before
     for file in (own, *sorted(root.parent.glob(f"*_report/{LEFT_OUT_BEFORE}"))):
         if file.is_file():

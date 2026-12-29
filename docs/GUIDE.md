@@ -139,7 +139,7 @@ uv run vla-fr5 web --enable-motion
 3. **Record.** Give the recording a name, for example `cube`. The page guides you through each episode, and asks whether it worked.
 
 - Record at least 100 episodes for each task.
-- Put the objects in other places every time.
+- Put the objects in other places every time. **Keep your fingers out of the gripper while you do it:** it follows its button also while the pedal is released and the FR5 stands still.
 - **Begin to move as soon as the recording starts.** A model that has seen arms waiting may wait forever.
 - Leave the cameras where they are, from the first recording to the last trial.
 

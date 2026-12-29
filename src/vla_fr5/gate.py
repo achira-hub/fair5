@@ -53,13 +53,23 @@ def needed(name: str) -> list[str]:
 def _enough(before: str, name: str, joints: Sequence[int], speed: float) -> tuple:
     """Which joints must have passed the test `before`, and at which speed."""
     if before == "every_stop":
-        return (6,), 0.0
+        # A stop from 5 deg/s says little about one from 60.
+        return (6,), _gentle(speed) if name == "one_joint" else speed
     if before == "one_joint":  # it is the first test of a speed, so it comes in steps itself
-        gentle = 0.0 if speed <= FIRST_SPEED else speed / STEP_UP
+        gentle = _gentle(speed)
         if name == "every_stop":
             return (6,), gentle
         return joints if BY_NAME[name].group == "Movement" else ALL, gentle
     return BY_NAME[before].covers, speed
+
+
+def _gentle(speed: float) -> float:
+    """How fast something must have been before it may be as fast as `speed`."""
+    return 0.0 if speed <= FIRST_SPEED else speed / STEP_UP
+
+
+STEERED = ("rehearsal", "every_stop", "follow", "test_recording", "record")
+"""In these, a person steers with the UR3, and it is loose."""
 
 
 def check_loose(config: Config, history: History) -> None:
@@ -102,7 +112,9 @@ def check_tests(
     for before in [*needed(name), *(("one_joint", "every_stop") if first else ())]:
         title, line = BY_NAME[before].title, last.get(before)
         if BY_NAME[before].covers:
-            who, fast = ((6,), 0.0) if first else _enough(before, name, joints, speed)
+            who, fast = _enough(before, name, joints, speed)
+            if first:
+                who, fast = (6,), _gentle(speed)
             if short := history.shortfall(before, config, who, fast):
                 failed = f" Its last result: {line['summary']}" if line else ""
                 raise NotTested(
@@ -136,6 +148,10 @@ def check_tests(
         done = history.tested(name, config)
         for j in joints:
             allowed = max(FIRST_SPEED, STEP_UP * done.get(j, 0.0))
+            if name == "follow" and len(joints) > 1 and j not in done:
+                # A joint that was calibrated the wrong way round shows itself here, and only when
+                # it is the only one that moves.
+                raise NotTested(name, f"first let J{j} follow the UR3 by itself.")
             if speed > allowed * 1.001:
                 raise ConfigError(
                     f"J{j} may move at {allowed:g} deg/s at most in this test, and not yet at "
@@ -169,6 +185,9 @@ def check(
 ) -> None:
     """Raises ConfigError unless this motion test may start with these settings."""
     if drivers.is_mock(config.follower.driver):
+        # Nothing that moves by itself. But the UR3 beside it may be a real one.
+        if name in STEERED and not drivers.is_mock(config.leader.freedrive_driver):
+            check_loose(config, history)
         return
     drivers.check_motion_lock(config, True)
     drivers.check_motion_setup(config)
@@ -194,6 +213,17 @@ def confirm(word: str, ask: Callable[[str], str] = input) -> None:
         answer = ""
     if answer.strip() != word:
         raise ConfigError("not confirmed. Nothing moved.")
+
+
+def mind_the_gripper(config: Config, ask: Callable[[str], str] = input) -> None:
+    """For settings with a real gripper and no real FR5. It moves without the pedal."""
+    if drivers.is_mock(config.gripper.driver):
+        return
+    try:
+        ask("\nThe gripper will move, also while the pedal is up. Take your fingers out. Then "
+            "press Enter. ")  # fmt: skip
+    except (EOFError, OSError):
+        raise ConfigError("nobody confirmed that the gripper may move. Nothing started.") from None
 
 
 def hold_the_ur3(config: Config, ask: Callable[[str], str] = input) -> None:

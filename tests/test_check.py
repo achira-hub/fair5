@@ -11,7 +11,7 @@ import yaml
 
 from vla_fr5 import drivers
 from vla_fr5.calibrate import CalibrationError, compare, run_calibrate
-from vla_fr5.check import run_check
+from vla_fr5.check import Report, _leader_weight, run_check
 from vla_fr5.config import ConfigError, GripperInputConfig, load_config
 from vla_fr5.drivers import with_mocks
 from vla_fr5.interfaces import DriverError
@@ -177,11 +177,19 @@ def test_older_polyscope_does_not_know_its_model(monkeypatch):
     module = types.SimpleNamespace(DashboardClient=Dashboard)
     monkeypatch.setitem(sys.modules, "dashboard_client", module)
 
-    def nobody_listens(ip):
-        raise OSError("connection refused")
-
-    monkeypatch.setattr("vla_fr5.ur3._payload_kg", nobody_listens)
+    monkeypatch.setattr("vla_fr5.ur3._payload_kg", lambda ip: None)
     assert Ur3Leader("127.0.0.1").details() == "CB3, PolyScope 3.5.1"
+
+
+def test_a_weight_that_could_not_be_asked_for_is_a_failure():
+    class Deaf(MockLeader):
+        def payload_kg(self):
+            raise DriverError("the UR3 could not be asked which weight it expects: no answer")
+
+    report = Report(lambda text: None)
+    config = load_config(None, ["leader.payload_kg=1"])
+    _leader_weight(report, Deaf(), config)
+    assert report.failed
 
 
 @pytest.mark.parametrize(

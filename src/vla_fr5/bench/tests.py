@@ -158,9 +158,9 @@ TESTS = (
         "emergency stop, and by pulling out each cable. Do it before the big joints move.",
         motion.every_stop, "FR5",
         uses=(*ARMS, "inputs", "mapping", "limits", "motion", "safety", "tool"),
-        needs=("one_joint",), covers=(6,),
+        needs=("one_joint",), covers=(6,), at_full_speed=True,
         must=("Pedal", "End of the program", "Emergency stop", "UR3 cable", "FR5 cable"),
-        fields=({**SPEED, "max": 10},),
+        fields=(SPEED,),
     ),
     Test(
         "follow", "Movement", "Follow the UR3",

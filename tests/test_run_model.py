@@ -1,6 +1,7 @@
 """The whole `run` command with stand-ins, and the rules for when a model may move the FR5."""
 
 import json
+import time
 from dataclasses import fields, replace
 
 import numpy as np
@@ -10,14 +11,16 @@ from operator_keys import Operator, Terminal
 
 from vla_fr5 import drivers, run_model
 from vla_fr5.config import CAP_LEADER_GAP_DEG, ConfigError, load_config
+from vla_fr5.controller import Reason, State
 from vla_fr5.drivers import with_mocks
 from vla_fr5.interfaces import Frame
 from vla_fr5.loop import SNAPSHOT
 from vla_fr5.mocks import READY_POSE_DEG, MockModel
+from vla_fr5.practice import new_panel, with_screen_pedal
 from vla_fr5.recorder import NO, QUIT, START_STOP, YES
 from vla_fr5.run_model import Guide, check_setup, model_config
 from vla_fr5.start_pose import StartPose
-from vla_fr5.trials import RESULTS
+from vla_fr5.trials import RESULTS, Stage
 
 SMALL = [f"cameras.{c}.{s}" for c in ("overhead", "wrist") for s in ("width=64", "height=48")]
 IMAGE = Frame(np.zeros((48, 64, 3), np.uint8), 1.0, 1)
@@ -356,6 +359,14 @@ def test_a_real_fr5_needs_a_real_model_and_real_cameras():
     assert check_setup(with_mocks(config), enable_motion=True) is None
 
 
+def test_an_open_address_is_refused_before_anybody_there_is_asked(tmp_path, monkeypatch):
+    monkeypatch.setattr(drivers, "make_model", lambda *_: 1 / 0)
+    config = spied(settings("model.address=tcp/127.0.0.1:7447"), tmp_path)
+    config = replace(config, model=replace(config.model, driver="lerobot"))
+    with pytest.raises(ConfigError, match="it must be `private`"):
+        run_model.run_model(config, tmp_path / "results", True, ask=lambda _: "run")
+
+
 def test_a_model_needs_all_joints_a_camera_and_a_folder():
     with pytest.raises(ConfigError, match="all six joints"):
         check_setup(settings("motion.joints=[6]"), True)
@@ -447,6 +458,53 @@ def test_the_gripper_acts_when_the_arm_gets_there():
         go(guide, snapshot(command=command))
         openings.append(guide.opening)
     assert openings == [1, 1, 1, 1, 1, 0, 0, 0]
+
+
+@pytest.mark.parametrize("state", list(State))
+@pytest.mark.parametrize("hold", [True, False])
+def test_an_answer_that_comes_after_the_pedal_was_released_moves_no_gripper(state, hold):
+    """The model is asked while the pedal is down, and its answer comes when the arm stops already.
+    The thread of the gripper looks at the newest state, and not at the one of the question."""
+    guide = Guide(Scripted(answer(1, 0.0)))
+    go(guide)
+    now = snapshot()
+    now["state"], now["hold"] = state, hold
+    assert guide.opening == 0.0
+    assert guide.opening_now(now) == (0.0 if state is State.FOLLOWING and hold else None)
+
+
+def test_the_gripper_stays_as_it_is_once_the_pedal_is_released(tmp_path, start, monkeypatch):
+    """The whole program. The first answer of the model says "close". While it thinks, the person
+    releases the pedal, so the answer comes too late."""
+    panel = new_panel(tmp_path)
+    looks, reasons, opening_now = [], set(), Guide.opening_now
+
+    class Slow(MockModel):
+        def step(self, seen, t, behind=0):
+            if self._steps == 0:
+                panel["pedal"] = 0
+                time.sleep(0.2)
+            wanted = super().step(seen, t, behind)
+            return np.append(seen["observation.state"][:6] if wanted is None else wanted[:6], 0.0)
+
+    def look(self, now):
+        looks.append((State(int(now["state"])), self.opening, opening_now(self, now)))
+        return looks[-1][2]
+
+    def person(s, pictures, trials, guide, gripper):
+        reasons.add(Reason(int(s["reason"])))
+        if trials.stage is Stage.WAITING:
+            panel["pedal"] = 1
+        elif guide.opening == 0:
+            time.sleep(0.1)  # the page takes its time, and the gripper has a thread of its own
+
+    monkeypatch.setattr(Guide, "opening_now", look)
+    start(
+        with_screen_pedal(settings(), panel.path), TRIAL[0], ("Did it", 0.5, NO),
+        ("Space: start", 0, QUIT), model=Slow(), watch=person,
+    )  # fmt: skip
+    late = [given for state, wanted, given in looks if state is not State.FOLLOWING and wanted == 0]
+    assert late and set(late) == {None}, reasons
 
 
 def test_after_a_pause_the_model_starts_again_from_where_the_fr5_is():

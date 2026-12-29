@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 import yaml
 
-from . import drivers, gate, status
+from . import drivers, gate, process, status
 from .bench.history import HISTORY, History
 from .calibrate import CalibrationError, run_calibrate
 from .check import run_check
@@ -220,6 +220,9 @@ class StopRequest:
     By default these raise an exception at whatever line is running. If that is the instant between
     the end of start-up and the start of the `with` block, the clean-up is skipped and the UR3 stays
     in freedrive. Setting a flag has no such gap, and a second Ctrl+C cannot cut the clean-up short.
+
+    The FR5 is told at once and directly. This program may be waiting for its terminal, and would
+    not get to the line that looks at the flag.
     """
 
     def __init__(self) -> None:
@@ -230,6 +233,7 @@ class StopRequest:
 
     def _request(self, *_: object) -> None:
         self._requested = True
+        process.stop_all()
 
     def __bool__(self) -> bool:
         return self._requested
@@ -242,7 +246,7 @@ def open_gate(
     gate.py."""
     if motion:
         gate.check(name, config, History(HISTORY), model, slower=slower)
-    elif name == "follow" and not drivers.is_mock(config.leader.freedrive_driver):
+    elif name in gate.STEERED and not drivers.is_mock(config.leader.freedrive_driver):
         gate.check_loose(config, History(HISTORY))
 
 
@@ -252,16 +256,25 @@ def ask_first(word: str, config: Config, motion: bool) -> None:
         gate.confirm(word)
         gate.check(word, config, History(HISTORY))  # again: the list may have stayed open for long
     else:
+        if (parts := drivers.stand_ins(config)) and not drivers.is_mock(config.leader.driver):
+            print(f"ONLY MADE UP in your settings: {', '.join(parts)}. Everything else is real.")
+        if motion:
+            gate.mind_the_gripper(config)
         gate.hold_the_ur3(config)
 
 
 def start_record(config: Config, args: argparse.Namespace) -> int:
-    open_gate("record", config, args.enable_motion)
-    if not args.enable_motion and config.follower.driver != "mock":
+    real = [
+        name
+        for name, driver in (("FR5", config.follower.driver), ("gripper", config.gripper.driver))
+        if not drivers.is_mock(driver)
+    ]
+    if real and not args.enable_motion:
         raise ConfigError(
-            "record needs --enable-motion, because a dry run has no real motion to save. "
-            "Practise with `teleop`, or try `record --mock`."
+            f"record needs --enable-motion, because it moves the {' and the '.join(real)}. A dry "
+            "run has no real motion to save. Practise with `teleop`, or try `record --mock`."
         )
+    open_gate("record", config, args.enable_motion)
     need_lerobot()
     from .record import check_setup, run_record
 
@@ -290,7 +303,7 @@ def start_run(config: Config, args: argparse.Namespace) -> int:
     motion = args.enable_motion or args.mock
     if not sys.stdin.isatty():
         raise ConfigError("run is controlled with keys. Start it directly in a terminal.")
-    if config.model.driver == "lerobot" or args.recording:
+    if drivers.is_lerobot(config.model.driver) or args.recording:
         need_lerobot()
     from .run_model import run_model
 

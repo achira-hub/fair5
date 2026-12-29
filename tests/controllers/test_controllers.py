@@ -1061,13 +1061,17 @@ def test_session_with_real_freedrive_keeps_time_and_ends_cleanly(bench, ur):
     with with_real_freedrive() as control:
         assert wait_for(lambda: control.snapshot()["state"] == State.FOLLOWING)
         assert ur.getRobotStatus() & FREEDRIVE_BIT
-        first = control.snapshot()
-        time.sleep(8)
-        last = control.snapshot()
-        assert last["state"] == State.FOLLOWING, Reason(int(last["reason"])).name
+        first = last = control.snapshot()
+        while last["t"] - first["t"] < 8:
+            time.sleep(0.05)
+            last = control.snapshot()
+            assert last["state"] == State.FOLLOWING, Reason(int(last["reason"])).name
         rate = (last["cycle"] - first["cycle"]) / (last["t"] - first["t"])
         print(f"\nrate {rate:.2f} Hz, late cycles {last['missed'] - first['missed']}")
         assert abs(rate - 125) < 1
+        time.sleep(1.3)  # nobody looks, as if the rest of the program hung
+        assert wait_for(lambda: control.snapshot()["state"] == State.IDLE)
+        assert control.snapshot()["reason"] == Reason.NOT_WATCHED and bench.rests()
     assert control.error() is None
     assert wait_for(lambda: not ur.getRobotStatus() & FREEDRIVE_BIT)
     time.sleep(0.5)
@@ -1089,7 +1093,7 @@ def test_the_first_ways_to_stop_on_the_page(bench, tmp_path):
         [*ARMS, "leader.freedrive_driver=mock", "mapping.calibrated=for this test",
          "inputs.hold.driver=pedal:TimedPedal", "inputs.hold.options.held_s=[[0.5, 4.0]]"],
     )  # fmt: skip
-    b = Bench(config, {"speed": 10}, True)
+    b = Bench(config, {"speed": 2}, True)  # the hand turns joint 6 at 2.2 at most
     person = Person(
         None,
         [("five ways", "go"), ("^Next: (pedal|end)", "go"), ("^Next", "go"),

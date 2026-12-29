@@ -63,7 +63,7 @@ def everything_before(history, name, config=None, model=None, without=()):
 
 def follow(config, history):
     """For the first time, and so slowly."""
-    gate.check("follow", config, history, None, None, tests.FIRST_SPEED)
+    gate.check("follow", config, history, None, (6,), tests.FIRST_SPEED)
 
 
 def edit(history, change):
@@ -87,7 +87,7 @@ def test_every_test_before_must_be_passed(history, phase_4, name):
     if name not in ("one_joint", "every_stop", "gripper"):
         assert "every_stop" in needed
     joints, speed = None, None
-    if name in ("one_joint", "every_stop"):
+    if name in ("one_joint", "every_stop", "follow"):
         joints = (6,)
     if tests.BY_NAME[name].covers:  # its first time
         speed = tests.FIRST_SPEED
@@ -631,6 +631,193 @@ def test_an_older_run_that_ends_later_overrules_nothing(history, name, older, ne
     assert history.last(real())[name]["status"] == "fail"
     assert not history.tested(name, real())
     assert "Pedal" not in history.passed_on(today, real()) and len(history.finished()) == 2
+
+
+# --- found in the sixth review: docs/REVIEW_6.md
+
+
+@pytest.mark.parametrize("name", ["one_joint", "every_stop", "follow", "stopping"])
+def test_a_test_that_was_stopped_while_the_fr5_moved_has_to_be_done_again(history, name):
+    """Somebody saw something, and pressed Stop in place of answering a question."""
+    passed(history, name)
+    before = history.tested(name, real())
+    history.add(name, real(), Verdict("skip", "", {"again": False}), [], [6])
+    assert history.tested(name, real()) == before
+    history.add(name, real(), Verdict("skip", "", {"again": True}), [], [6])
+    assert history.tested(name, real()) == {j: v for j, v in before.items() if j != 6}
+
+
+def test_a_rehearsal_that_was_stopped_opens_no_motion(history, phase_4):
+    everything_before(history, "one_joint")
+    gate.check("one_joint", real(), history, None, (6,), 5.0)
+    history.add("rehearsal", real(), Verdict("skip", "Stopped", {"again": True}), [])
+    with pytest.raises(gate.NotTested, match="was not passed: Stopped") as e:
+        gate.check("one_joint", real(), history, None, (6,), 5.0)
+    assert e.value.test == "rehearsal"
+    passed(history, "rehearsal")
+    gate.check("one_joint", real(), history, None, (6,), 5.0)
+
+
+def test_stops_that_were_stopped_early_count_only_as_far_as_they_got(history):
+    """In the morning everything worked. Later somebody ended the test at the first stop."""
+    today = datetime.now().astimezone().date().isoformat()
+    history.add("stops", real(), Verdict("ok", "", {"part": "daily"}), DAILY)
+    history.add("stops", real(), Verdict("skip", "", {"part": "daily", "again": True}), DAILY[:2])
+    assert history.passed_on(today, real()) == {"Pedal", "Pedal unplugged"}
+
+
+@pytest.mark.parametrize("name", ["stops", "follow", "connections"])
+def test_a_test_that_began_before_an_exchange_says_nothing_about_the_new_one(history, name):
+    """Another page has written down the exchange meanwhile."""
+    today = datetime.now().astimezone().date().isoformat()
+    run = history.begin(name, real(), [6])
+    History(history.path).exchanged("another pedal")
+    history.current = ""
+    data = {"tested": {6: 10.0} if name == "follow" else {}}
+    history.add(name, real(), Verdict("ok", "", data), DAILY, [6], run)
+    assert name not in history.last(real()) and not history.passed_on(today, real())
+    assert not history.tested(name, real())
+    passed(history, name)
+    assert name in history.last(real())
+
+
+def test_the_test_that_notices_another_firmware_counts_itself(history):
+    def connected(version):
+        run = history.begin("connections", real())
+        history.current = ""
+        data = {"hardware": {"FR5": version}}
+        history.add("connections", real(), Verdict("ok", "", data), [], run=run)
+
+    connected("3.8.3")
+    passed(history, "stops")
+    connected("3.8.4")
+    assert set(history.last(real())) == {"connections"}
+    assert history.robots() == {"FR5": "3.8.4"}
+
+
+def test_what_follows_the_ur3_is_no_faster_than_the_stops_that_were_tried(history, phase_4):
+    """Every way to stop was tried at 5 deg/s, and then everything was allowed up to 60."""
+    fast = real(*FAST)
+    everything_before(history, "record", fast, without=("every_stop",))
+    for name in ("one_joint", "follow", "stopping"):
+        passed(history, name, fast, tested={j: 60.0 for j in tests.ALL})
+    passed(history, "every_stop", fast, tested={6: 5.0})
+    gate.check("follow", fast, history, None, (6,), 5.0)
+    gate.check("one_joint", fast, history, None, (1,), 10.0)  # the next step
+    for name, joints, speed in (
+        ("one_joint", (1,), 11.0), ("follow", (6,), 10.0), ("stopping", (1,), 10.0),
+        ("record", None, None), ("replay", None, None),
+    ):  # fmt: skip
+        with pytest.raises(gate.NotTested) as e:
+            gate.check(name, fast, history, None, joints, speed)
+        assert e.value.test == "every_stop"
+    gate.check("every_stop", fast, history, None, (6,), 10.0)
+    passed(history, "every_stop", fast, tested={6: 60.0})
+    gate.check("record", fast, history)
+
+
+def test_every_way_to_stop_can_be_tried_at_every_speed_that_can_be_set():
+    limits = {t.name: f["max"] for t in tests.TESTS for f in t.fields if f["name"] == "speed"
+              and f["kind"] == "number"}  # fmt: skip
+    assert limits["every_stop"] == limits["follow"] == limits["one_joint"] == 60
+
+
+def test_all_joints_follow_only_after_each_one_did_by_itself(history, phase_4):
+    """A joint that was calibrated the wrong way round shows itself when it moves alone."""
+    everything_before(history, "follow")
+    for j in tests.ALL:
+        with pytest.raises(gate.NotTested, match=f"first let J{j} follow the UR3 by itself"):
+            gate.check("follow", real(), history, None, tests.ALL, 5.0)
+        gate.check("follow", real(), history, None, (j,), 5.0)
+        passed(history, "follow", tested={j: 5.0})
+    gate.check("follow", real(), history, None, tests.ALL, 5.0)
+
+
+MIXED = ("follower.driver=mock", "leader.payload_kg=0")
+
+
+@pytest.mark.parametrize("motion", [True, False])
+@pytest.mark.parametrize("name", ["follow", "record"])
+def test_a_stand_in_for_the_fr5_makes_no_real_ur3_loose_too_early(
+    history, monkeypatch, name, motion
+):
+    monkeypatch.setattr(cli, "HISTORY", history.path)
+    config = real(*MIXED)
+    with pytest.raises(gate.NotTested, match='first pass the test "This computer"'):
+        cli.open_gate(name, config, motion)
+    b = Bench(config, {"joint": 6}, True, history=history)
+    with pytest.raises(gate.NotTested):
+        tests.check_allowed(tests.BY_NAME[name], b)
+    everything_before(history, "rehearsal", config)
+    cli.open_gate(name, config, motion)
+    tests.check_allowed(tests.BY_NAME[name], b)
+    assert set(gate.STEERED) >= {t.name for t in tests.TESTS if t.loose}
+
+
+def test_no_real_gripper_moves_without_the_word_for_motion(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "run_record", lambda *_: 1 / 0, raising=False)
+    settings = ["follower.driver=mock", "leader.driver=mock", "leader.freedrive_driver=mock",
+                "gripper.driver=my_gripper:Gripper", "inputs.hold.driver=mock"]  # fmt: skip
+    options = [x for s in settings for x in ("--set", s)]
+    assert cli.main(["record", str(tmp_path / "x"), *options]) == 2
+    text = capsys.readouterr().err
+    assert "needs --enable-motion" in text and "the gripper" in text and "FR5" not in text
+
+
+def test_nobody_is_surprised_by_a_real_gripper_beside_a_stand_in():
+    asked = []
+    config = real(*MIXED, "gripper.driver=my_gripper:Gripper")
+    gate.mind_the_gripper(config, asked.append)
+    assert "gripper will move" in asked[0]
+    gate.mind_the_gripper(real(*MIXED), asked.append)
+    assert len(asked) == 1
+
+    def nobody(_):
+        raise EOFError
+
+    with pytest.raises(ConfigError, match="nobody confirmed"):
+        gate.mind_the_gripper(config, nobody)
+
+
+@pytest.mark.parametrize("motion", [True, False])
+def test_the_question_about_the_fingers_comes_before_the_start(monkeypatch, motion):
+    asked = []
+    monkeypatch.setattr(gate, "mind_the_gripper", lambda config: asked.append("fingers"))
+    monkeypatch.setattr(gate, "hold_the_ur3", lambda config: asked.append("UR3"))
+    cli.ask_first("follow", real(*MIXED, "gripper.driver=my_gripper:Gripper"), motion)
+    assert asked == ["fingers"] * motion + ["UR3"]
+
+
+def test_settings_that_are_partly_made_up_say_so(monkeypatch, capsys):
+    monkeypatch.setattr(gate, "hold_the_ur3", lambda config: None)
+    cli.ask_first("follow", real(*MIXED), True)
+    assert "ONLY MADE UP in your settings: FR5" in capsys.readouterr().out
+    cli.ask_first("follow", drivers.with_mocks(real()), True)
+    assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "driver", ["lerobot", "vla_fr5.remote_model:LeRobotModel", "own_model:Own"]
+)
+def test_the_address_counts_whatever_the_model_is_called(tmp_path, monkeypatch, driver):
+    (tmp_path / "own_model.py").write_text(
+        "from vla_fr5.remote_model import LeRobotModel\nclass Own(LeRobotModel): pass\n"
+    )
+    monkeypatch.syspath_prepend(tmp_path)
+    with pytest.raises(ConfigError, match="it must be `private`"):
+        drivers.check_model_address(
+            real(f"model.driver={driver}", "model.address=tcp/127.0.0.1:7447")
+        )
+    drivers.check_model_address(real(f"model.driver={driver}", "model.address=private"))
+    assert drivers.is_lerobot(driver) is (driver != "own_model:Own")
+
+
+@pytest.mark.parametrize("driver", ["ur3_rtde", "vla_fr5.ur3:Ur3Leader"])
+def test_a_missing_address_is_named_whatever_the_driver_is_called(driver):
+    config = real(f"leader.driver={driver}")
+    config = replace(config, leader=replace(config.leader, ip=None))
+    with pytest.raises(ConfigError, match=r"leader.ip is not set"):
+        drivers.make_leader(config)
 
 
 def test_an_unknown_speed_of_the_answers_opens_no_trial(history, phase_4):

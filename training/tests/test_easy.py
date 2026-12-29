@@ -23,6 +23,9 @@ STEP = (
     "lr:1.0e-05 data_s:0.001 prep_s:0.004 updt_s:1.990 step_s:2.000 smp/s:4 mem_gb:30.10"
 )
 SAVE = "INFO 2026-12-23 16:01:12 ot_train.py:929 Checkpoint policy after step {}"
+WEIGHTS = b'{"w":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}'
+WEIGHTS = len(WEIGHTS).to_bytes(8, "little") + WEIGHTS + bytes(8)
+"""A file of weights with two numbers."""
 FAKE_LEROBOT = """
 import json, os, sys
 from pathlib import Path
@@ -38,6 +41,7 @@ for step in range(start + 100, 401, 100):
     (here / "training_state").mkdir(parents=True)
     (here / "pretrained_model").mkdir()
     (here / "pretrained_model" / "config.json").write_text('{"device": "cpu"}')
+    (here / "pretrained_model" / "model.safetensors").write_bytes(WEIGHTS)
     settings = {"steps": 400, "log_freq": 100, "dataset": {"root": "the-data", "eval_split": 0.1}}
     (here / "pretrained_model" / "train_config.json").write_text(json.dumps(settings))
     last.unlink(missing_ok=True)
@@ -52,7 +56,7 @@ def server(tmp_path, monkeypatch, recording):
     shutil.copytree(recording, "recordings/cube")
     seen = SimpleNamespace(stop_at=400, message="", fits=[True], runs=[], tested=[])
     program = tmp_path / "fake_lerobot.py"
-    program.write_text(f"STEP = {STEP!r}\nSAVE = {SAVE!r}\n{FAKE_LEROBOT}")
+    program.write_text(f"STEP = {STEP!r}\nSAVE = {SAVE!r}\nWEIGHTS = {WEIGHTS!r}\n{FAKE_LEROBOT}")
     real = train.command
 
     def command(config, dataset, output, passes, extra, checkpoints):
@@ -236,6 +240,49 @@ def test_a_checkpoint_that_was_cut_off_is_no_model(server, capsys):
     assert places.checkpoints(run) == []
 
 
+def test_half_a_checkpoint_is_no_model_wherever_it_lies(server, capsys):
+    """`./vla train` itself has set it aside. And a copy may break off, or hold no links."""
+    server.stop_at = 200
+    vla("train", "pi05", "recordings/cube")
+    run = Path("runs/pi05-cube")
+    aside = run / "checkpoints" / "cut-off-000300-1"
+    shutil.copytree(run / "checkpoints" / "000200", aside)
+    for path in (aside, aside / "pretrained_model"):
+        with pytest.raises(FileNotFoundError, match="is not complete"):
+            places.find_checkpoint(str(path))
+
+    # Copied by a program that follows links: `last` is a folder, and it still knows its step.
+    shutil.copytree(run, copy := Path("runs/copied"))
+    last = copy / "checkpoints" / "last"
+    assert last.is_dir() and not last.is_symlink()
+    (last / "training_state" / "training_step.json").write_text('{"step": 200}')
+    shutil.copytree(copy / "checkpoints" / "000200", copy / "checkpoints" / "000300")
+    assert [c.name for c in places.checkpoints(copy)] == ["000100", "000200"]
+    with pytest.raises(FileNotFoundError):
+        places.find_checkpoint("copied/300")
+    assert places.find_checkpoint("copied") == last / "pretrained_model"
+    before = sorted(copy.rglob("*"))
+    with pytest.raises(RuntimeError, match="needs a link there"):  # LeRobot would fail much later
+        train.train(places.find_config("pi05"), Path("recordings/cube"), copy, 1, [])
+    assert sorted(copy.rglob("*")) == before
+
+
+@pytest.mark.parametrize("left", [0, 5, 40, len(WEIGHTS) - 1])
+def test_weights_that_were_not_copied_to_the_end_are_no_model(server, left):
+    vla("train", "pi05", "recordings/cube")
+    run = Path("runs/pi05-cube")
+    assert len(places.checkpoints(run)) == 4 and places.find_checkpoint("pi05-cube/400")
+    weights = run / "checkpoints" / "000400" / "pretrained_model" / "model.safetensors"
+    weights.write_bytes(WEIGHTS[:left])
+    assert [c.name for c in places.checkpoints(run)] == ["000100", "000200", "000300"]
+    with pytest.raises(FileNotFoundError, match="is not complete"):
+        places.find_checkpoint("pi05-cube")
+    weights.unlink()
+    with pytest.raises(FileNotFoundError, match="is not complete"):
+        places.find_checkpoint("pi05-cube")
+    assert places.find_checkpoint("pi05-cube/300")
+
+
 def test_a_mark_that_came_after_the_first_start_is_not_kept_quiet(server, capsys):
     from vla_fr5.episodes import leave_out
 
@@ -357,13 +404,23 @@ def test_the_tunnel_command_leads_through_the_login_computer(monkeypatch):
     ssh = "mkdir -p -m 700 ~/.vla-fr5 && ssh -N -o ExitOnForwardFailure=yes"
     ssh += " -o StreamLocalBindUnlink=yes"
     here = '-L "$HOME/.vla-fr5/model"'  # no port: everybody could take it
-    assert serve.tunnel("tcp/127.0.0.1:7447") == f"{ssh} {here}:127.0.0.1:7447 me@gpubox"
+    address = serve.private_address(Path("/tmp/vla-x"))
+    assert serve.tunnel(address) == f"{ssh} {here}:/tmp/vla-x/model me@gpubox"
     monkeypatch.setenv("SLURMD_NODENAME", "node7")
     monkeypatch.setenv("SLURM_SUBMIT_HOST", "login1")
     way = f"{ssh} -J me@login1 {here}"
-    assert serve.tunnel("tcp/127.0.0.1:9000") == f"{way}:127.0.0.1:9000 me@node7"
-    address = serve.private_address(Path("/tmp/vla-x"))
     assert serve.tunnel(address) == f"{way}:/tmp/vla-x/model me@node7"
+
+
+def test_a_server_that_others_can_use_never_looks_private_on_the_robot(monkeypatch, capsys):
+    """The robot computer lets a model move the FR5 only from its private file."""
+    monkeypatch.setattr("getpass.getuser", lambda: "me")
+    monkeypatch.setattr("socket.gethostname", lambda: "gpubox")
+    for name in ("SLURMD_NODENAME", "SLURM_SUBMIT_HOST"):
+        monkeypatch.delenv(name, raising=False)
+    command = serve.tunnel("tcp/127.0.0.1:7447")
+    assert command.endswith("-L 127.0.0.1:7447:127.0.0.1:7447 me@gpubox")
+    assert serve.ROBOT_FOLDER not in command
 
 
 # --- the ./vla script -----------------------------------------------------------------------------

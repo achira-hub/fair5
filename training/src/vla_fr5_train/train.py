@@ -272,6 +272,13 @@ def train(
     checkpoints: int = _CHECKPOINTS,
 ) -> int:
     check_model(with_options(load_settings(config), extra))
+    last = output / "checkpoints" / "last"
+    if last.is_dir() and not last.is_symlink():
+        raise RuntimeError(
+            f"{last} is a folder, and LeRobot needs a link there: it could not save its next "
+            "checkpoint. The run was copied without its links. Copy it again with `rsync -a`, or "
+            "start a new run with --name NEW-NAME"
+        )
     set_aside_cut_off(output)
     run = command(config, dataset, output, passes, extra, checkpoints)
     if output.exists() and "--resume=true" not in run:
@@ -314,7 +321,7 @@ def set_aside_cut_off(output: Path) -> None:
     """The training was killed while it saved. LeRobot goes on from the checkpoint before, and would
     later write into this folder again, between what is left in it."""
     for half in places.cut_off(output):
-        aside = half.with_name(f"cut-off-{half.name}-{int(time.time())}")
+        aside = half.with_name(f"{places.CUT_OFF}{half.name}-{int(time.time())}")
         half.rename(aside)
         print(f"Checkpoint {int(half.name)} was not finished. Moved it to {aside}.", flush=True)
 

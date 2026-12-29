@@ -113,7 +113,8 @@ class Leader(Device):
         return
 
     def payload_kg(self) -> float | None:
-        """The weight that the arm itself expects on its flange, or None if it does not say."""
+        """The weight that the arm itself expects on its flange. None only if it has no way to say
+        it. If the question fails, raise DriverError, because then nobody knows the weight."""
         return None
 
 
@@ -216,6 +217,9 @@ class Button(Device):
         device lies in the future, and the session then ends with an error.
       * `pressed` is `True` or `False`, and never a text or a number from the device: "0" would
         count as true. Everything else ends the session with an error.
+      * Every answer is the newest one. It is never older than the one before.
+      * No bouncing: every release counts, however short it was, and stops the FR5. So report a
+        release at once, and "pressed" only after the contact was closed for 20 to 50 ms.
       * Raise DriverError if the device is gone.
       * Only a pedal with a cable. When a pedal by radio dies while it is pressed, the computer
         keeps "pressed" for ever, and answers every question with it. Best is a pedal whose contact

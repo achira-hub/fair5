@@ -20,12 +20,15 @@ ENOUGH_TRIALS = 10
 """With fewer, one lucky trial decides."""
 ENOUGH_FOR_A_TASK = 5
 """With fewer in one of the tasks, two equal models look different in more than 5% of cases."""
-RARE = 0.008
+RARE = 0.0035
 """A winner is named if two equal models would differ as much in at most so many cases. Not in the
 usual 5%, because people look again after every few trials, and stop as soon as there is a winner.
+
 Even if somebody looks after every single trial, up to 100 with each model, two equal models then
-get a winner in at most 5% of all comparisons: 4.7% if both succeed in half of the trials, and less
-for every other rate. With 1% here, it would be 5.8%."""
+get a winner in at most 5% of all comparisons, in whatever order the trials are done. That holds
+even for somebody who always gives the next trial to the model for which it helps most. If the
+models take turns, one by one or in blocks, it is 2.5% at most. A test works this out exactly, for
+one task. With 0.8% here, somebody who chooses the order could get a winner in 9.5% of the cases."""
 LONG_ENOUGH_S = 3.0
 """A shorter trial was stopped for another reason, before the arm could get anywhere."""
 
@@ -251,9 +254,10 @@ def judge(best: Group, other: Group, pairs: int = 1) -> str:
             )
         if by_chance <= RARE / pairs:
             return f"{best.name} is better than {other.name}, by {low:.0%} to {high:.0%}.{remarks}"
+        often = f"{by_chance:.0%}" if by_chance > 0.02 else f"{by_chance:.1%}"
         return (
             f"{best.name} or {other.name}: cannot be told apart yet. Two equal models would differ "
-            f"as much in {by_chance:.0%} of such comparisons. Do more trials with both.{remarks}"
+            f"as much in {often} of such comparisons. Do more trials with both.{remarks}"
         )
     return (
         f"{best.name} or {other.name}: cannot be told apart yet. The true difference is between "

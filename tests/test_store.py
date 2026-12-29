@@ -210,6 +210,43 @@ def test_a_mixture_is_refused(tmp_path, config, change, reason):
     opened(root, start).close()
 
 
+def test_a_file_that_has_the_name_of_the_lock_is_not_emptied(tmp_path, config):
+    (lock := tmp_path / ".data.lock").write_text("somebody else's")
+    opened(tmp_path / "data", config).close()
+    assert lock.read_text() == "somebody else's"
+
+
+BARE = "workspace.tool_offset_mm=[0,0,0]", "workspace.no_tool=true"
+
+
+@pytest.mark.parametrize(
+    ("before", "now", "refused"),
+    [
+        (["workspace.tool_offset_mm=[0,0,150]"], ["workspace.tool_offset_mm=[0,0,154]"], False),
+        (["workspace.tool_offset_mm=[0,0,150]"], ["workspace.tool_offset_mm=[0,0,156]"], True),
+        (["workspace.tool_offset_mm=[0,0,150]"], BARE, True),
+        (BARE, ["workspace.tool_offset_mm=[0,0,30]"], True),
+        (BARE, BARE, False),
+        ([], ["workspace.tool_offset_mm=[0,0,150]"], False),  # it was not known before
+    ],
+)
+def test_another_tool_cannot_continue_a_dataset(before, now, refused):
+    session = {"config": load_config(None, [*SMALL, *before]).to_dict()}
+    changed = _what_changed([session], {}, load_config(None, [*SMALL, *now]))
+    assert bool(changed) is refused and all("length of the tool" in c for c in changed)
+
+
+def test_a_tool_cannot_grow_a_little_every_day():
+    """Each time it was compared with the last session only, and 4 mm more were always allowed."""
+    config = [load_config(None, [*SMALL, f"workspace.tool_offset_mm=[0,0,{z}]"])
+              for z in (150, 154, 158)]  # fmt: skip
+    sessions = [{"config": c.to_dict()} for c in config[:2]]
+    assert not _what_changed(sessions[:1], {}, config[1])
+    assert _what_changed(sessions, {}, config[2]) == [
+        "the length of the tool was [0.0, 0.0, 150.0], and is [0.0, 0.0, 158.0] now"
+    ]
+
+
 def test_another_fr5_cannot_continue_a_dataset(tmp_path, config):
     """V5 and V6 have links of different length."""
     root = tmp_path / "data"
@@ -240,11 +277,16 @@ def test_videos_of_a_crash_are_removed(tmp_path, config):
     make("tmp_clips_1", "holiday.mp4")  # somebody else's, and there before
     fill(store, config, 2)
     store._begin_save()
-    make("tmpab12_x9k", "wrist_000.mp4")
+    make("tmpab12_x9k", "observation.images.wrist_001.mp4")
+    make("tmpcd12_x9k", "observation.images.wrist_streaming.mp4")
+    make("tmpfilme_24", "film.mp4")
+    make("tmpnotes_24", "notes.txt")
     make("tmpzz12_x9k", "my notes.docx")
     store._lock.close()  # as the system does when a program dies
     opened(root, config).close()
-    assert not (root / "tmpab12_x9k").exists()
+    assert not (root / "tmpab12_x9k").exists() and not (root / "tmpcd12_x9k").exists()
+    assert (root / "tmpfilme_24" / "film.mp4").exists()  # a person may use such names too
+    assert (root / "tmpnotes_24" / "notes.txt").exists()
     assert (root / "tmpzz12_x9k" / "my notes.docx").exists()  # that is not from this program
     assert (root / "tmp_clips_1" / "holiday.mp4").exists()
     opened(root, config).close()  # nothing was interrupted, so nothing is removed

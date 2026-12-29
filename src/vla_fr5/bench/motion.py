@@ -30,7 +30,8 @@ from .setup import Bench, joints_of
 from .talk import Status, Talk, Verdict
 
 BEFORE = (
-    "The emergency stop of the FR5 is in my hand or a second person's hand, and was tested today",
+    "A second person has the emergency stop of the FR5 in their hand, watches only the FR5, and "
+    "has tested it today",
     "Nobody is within reach of the FR5, and nobody can walk in",
     "The FR5 can turn as far as this test asks, without touching the table, its cables or itself",
     "On the FR5's pendant, its speed limit, joint limits and collision detection are on",
@@ -49,8 +50,8 @@ FAST_SHARE = 0.9
 """A stop from less than this share of the top speed says little, so it does not count."""
 EVEN_S = 0.4
 """At least so long, a swing must keep its top speed. Nobody could release the pedal in time."""
-TURNS_DEG_S = 1.0
-"""Joint 6 is really turning if it is faster than this."""
+FAST_WINDOW_S = 0.05
+"""The speed of a joint is measured over at least this time."""
 MOVED_DEG = 0.3
 """If the FR5 stands so far from where it stood, somebody has moved it in the meantime."""
 REACHED_S = 0.4
@@ -87,9 +88,16 @@ def height_of_the_tip(config: Config, q_deg: Array, generation: str) -> tuple[st
     if not box:
         return ()
     what = "flange" if config.workspace.no_tool else "tip of the tool"
+    now = float(box.tool_point(q_deg)[2])
+    room = ""
+    if (lowest := config.workspace.min_tool_height_mm) is not None:
+        room = (
+            f". The program lets it go {max(0.0, now - lowest):.0f} mm lower than that, and I "
+            "measured that this is still above the table"
+        )
     return (
-        f"I measured it: the {what} is about {box.tool_point(q_deg)[2]:.0f} mm above the base of "
-        "the FR5 now. If not, the length of the tool in the settings is wrong",
+        f"I measured it: the {what} is about {now:.0f} mm above the base of the FR5 now{room}. If "
+        "not, the length of the tool or its lowest height in the settings is wrong",
     )
 
 
@@ -296,8 +304,9 @@ def every_stop(b: Bench, talk: Talk) -> Verdict:
         f"At most {config.motion.max_speed_deg_s:g} degrees a second. Before each of them, line up "
         "joint 6 of both arms. The UR3 becomes loose every time, so hold it.", ur3=True,
     )  # fmt: skip
+    speeds: list[float] = []
     for name, do, text, wanted, clear in WAYS:
-        while not (done := _stop_once(b, talk, config, name, do, text, wanted)):
+        while not (done := _stop_once(b, talk, config, name, do, text, wanted, speeds)):
             clear_ = b.how("Clear what stopped the robots, on their pendants",
                            "Set the arms at the bottom back to normal")  # fmt: skip
             _wait_until_both_run(b, talk, clear_)
@@ -307,15 +316,39 @@ def every_stop(b: Bench, talk: Talk) -> Verdict:
             _wait_until_both_run(b, talk, b.how(clear, again))
         if talk.results[-1]["status"] == "fail":
             break
-    good = all(r["status"] == "ok" for r in talk.results) and len(talk.results) == len(WAYS)
-    speed = config.motion.max_speed_deg_s
-    return talk.verdict(tested={6: speed} if good else {})
+    if len(speeds) < len(WAYS) or any(r["status"] != "ok" for r in talk.results):
+        return talk.verdict(tested={})
+    # A stop from a slow movement says nothing about one from a fast one. The slowest one counts.
+    limit = config.motion.max_speed_deg_s
+    speed = limit * min(1.0, min(speeds) / limit / REACHED)
+    enough: Status = "ok" if speed >= limit else "warn"
+    more = "" if enough == "ok" else f", not {limit:g}. Turn it faster in every way to stop"
+    talk.result("Counts for", enough, f"J6 up to {speed:.3g} deg/s{more}")
+    return talk.verdict(tested={6: speed})
+
+
+def _turning_speed(rows: list[np.void]) -> float:
+    """The highest speed of joint 6 of the FR5 in these snapshots, in deg/s."""
+    seen = [
+        (float(s["follower_t"]), float(s["follower_deg"][5]))
+        for s in rows if State(int(s["state"])) is State.FOLLOWING
+    ]  # fmt: skip
+    speeds = [
+        abs(b - a) / (t1 - t0)
+        for i, (t0, a) in enumerate(seen)
+        for t1, b in seen[i + 1 :]
+        if t1 - t0 >= FAST_WINDOW_S
+    ]
+    return max(speeds, default=0.0)
 
 
 def _stop_once(
-    b: Bench, talk: Talk, config: Config, name: str, do: str, text: str, wanted: set[Reason]
-) -> str:
-    """ "" if it has to be repeated, because something else stopped it."""
+    b: Bench, talk: Talk, config: Config, name: str, do: str, text: str, wanted: set[Reason],
+    speeds: list[float],
+) -> str:  # fmt: skip
+    """ "" if it has to be repeated, because something else stopped it. Adds to `speeds` how fast
+    joint 6 turned when it was stopped."""
+    fast = REACHED * config.motion.max_speed_deg_s
     with Arms(b.config) as arms:  # the picture must show how they stand now, not before
         talk.choose(
             f"Next: {name[0].lower() + name[1:] if name[:3] not in ('UR3', 'FR5') else name}",
@@ -341,9 +374,7 @@ def _stop_once(
         s = fresh(session)
         if s is None or State(int(s["state"])) is not State.FOLLOWING or len(last) < 20:
             return None
-        passed = float(s["t"] - last[0]["t"])
-        turned = abs(float(s["follower_deg"][5] - last[0]["follower_deg"][5]))
-        return True if passed > 0.05 and turned / passed > TURNS_DEG_S else None
+        return True if _turning_speed(last) >= fast else None
 
     def ended(session: TeleopSession) -> Reason | None:
         s = fresh(session)
@@ -358,7 +389,10 @@ def _stop_once(
     with TeleopSession(config, enable_motion=True) as session:
         tip = b.how("", ' In practice, "Keep it held" and "Move by itself" leave a hand free.')
         talk.now(
-            "Hold the pedal and turn joint 6 of the UR3 slowly", f"Keep turning it.{tip}", skip
+            "Hold the pedal and turn joint 6 of the UR3",
+            f"Turn it evenly, so that the FR5 reaches {fast:.3g} degrees a second. It is never "
+            f"faster than {config.motion.max_speed_deg_s:g}. Keep turning it.{tip}",
+            skip,
         )
         if talk.wait(lambda: turning(session), every_s=0.004) == "skip":
             talk.result(name, "skip", "not tested")
@@ -370,13 +404,14 @@ def _stop_once(
                 {"nothing": "I did it, and the FR5 went on", **skip},
             )  # fmt: skip
             answer = talk.wait(lambda: ended(session), every_s=0.004)
+            speed = _turning_speed(last)  # now, because the last moments do not stay for long
             until = time.monotonic() + SAYS_SO_S * (name == "Emergency stop" and answer in wanted)
             while not certain and time.monotonic() < until:
                 s = fresh(session)
                 certain = s is not None and bool(s["emergency_stop"])
                 time.sleep(0.01)
         else:  # the program ends in the middle of the movement, as if you had pressed Stop
-            answer = None
+            answer, speed = None, _turning_speed(last)
     if answer == "skip":
         talk.result(name, "skip", "not tested")
         return "skip"
@@ -408,7 +443,8 @@ def _stop_once(
         return ""
     if still == "yes":
         text = f"noticed as {'emergency stop' if certain else noticed}. " if do else ""
-        talk.result(name, "ok", f"{text}The FR5 stood still at once")
+        talk.result(name, "ok", f"{text}The FR5 stood still at once, from {speed:.1f} deg/s")
+        speeds.append(speed)
     else:
         talk.result(name, "fail", "it went on. Do not let it move again before this is clear")
     return "done"

@@ -139,14 +139,18 @@ def tunnel(address: str) -> str:
 
     On the robot computer, too, it ends in a file inside a folder that belongs to one user alone.
     With a port, every other user there could answer in place of the model, and so move the FR5.
-    `ssh` replaces the file of an earlier tunnel, and ends at once if it cannot make its own."""
-    if address.startswith(PRIVATE):
-        there = shlex.quote(address.removeprefix(PRIVATE))
-    else:
-        there = f"127.0.0.1:{address.rpartition(':')[2]}"
+    `ssh` replaces the file of an earlier tunnel, and ends at once if it cannot make its own.
+
+    A server at a port of this computer is open to its other users. The tunnel to it ends at a port
+    too, and never in that file: the robot computer takes a model from there for private, and would
+    let it move the FR5."""
     me, here = getpass.getuser(), os.environ.get("SLURMD_NODENAME") or socket.gethostname()
     login = os.environ.get("SLURM_SUBMIT_HOST")
     through = f"-J {me}@{login} " if login and login != here else ""
+    if not address.startswith(PRIVATE):
+        port = f"127.0.0.1:{address.rpartition(':')[2]}"
+        return f"ssh -N -o ExitOnForwardFailure=yes {through}-L {port}:{port} {me}@{here}"
+    there = shlex.quote(address.removeprefix(PRIVATE))
     options = "-o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes"
     end = f'"$HOME/{ROBOT_FOLDER}/model"'
     return (
@@ -216,9 +220,12 @@ def serve(
         )
     if not alone:
         here = "127.0.0.1" in address or "localhost" in address
+        where = f"tcp/127.0.0.1:{address.rpartition(':')[2]}" if here else address
         print(
             f"WARNING: every user of {'this computer' if here else 'the network'} can use this "
-            "server. It has no password.",
+            "server, or answer in its place. It has no password. It is only for tests without "
+            f"motion, with `model.address: {where}` on the robot computer. For the real FR5, start "
+            "it again without an address.",
             flush=True,
         )
     run_server(server_config(checkpoint, robot, address, device, rtc, name))

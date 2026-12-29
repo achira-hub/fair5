@@ -2,6 +2,7 @@
 
 import functools
 import json
+import math
 
 import numpy as np
 import pytest
@@ -9,6 +10,8 @@ import pytest
 from vla_fr5 import cli, start_pose
 from vla_fr5.config import ConfigError
 from vla_fr5.results import (
+    ENOUGH_TRIALS,
+    RARE,
     Group,
     chance_of_such_a_gap,
     compared,
@@ -89,11 +92,11 @@ def test_speeds_and_instructions_are_kept_apart(tmp_path):
 def test_an_easy_task_that_was_tried_more_often_is_no_advantage(tmp_path):
     """Both do "easy" always, and "hard" in 1 of 5 and 3 of 5. Counted together, a would win."""
     a = trials(tmp_path / "a", 60, 0, tasks=("easy",), model="a")
-    trials(a, 4, 16, tasks=("hard",), model="a")
+    trials(a, 6, 24, tasks=("hard",), model="a")
     b = trials(tmp_path / "b", 20, 0, tasks=("easy",), model="b")
-    trials(b, 36, 24, tasks=("hard",), model="b")
+    trials(b, 54, 36, tasks=("hard",), model="b")
     first, second = read_groups([a, b])
-    assert first.share > second.share  # 80% against 70%
+    assert first.share > second.share  # 73% against 67%
     assert [g.name for g in ranked([first, second])] == ["b", "a"]
     text = report([a, b])
     assert "b is better than a" in text
@@ -250,45 +253,64 @@ def test_equal_models_seldom_get_a_winner(models, tasks):
     assert wrong / 300 < 0.07  # 5%, and room for the chance in 300 comparisons
 
 
-def test_looking_after_every_single_trial_stays_below_5_percent():
-    """No chance in here: every way in which up to 100 trials with each of two equal models can go,
-    with its probability. The two take turns."""
+MOST = 100
+"""Trials with each model. Nobody does more than that by hand."""
 
-    @functools.cache
-    def group(name, good, n):
-        return Group(name, [
-            {"success": i < good, "task": "t", "model": name, "slower": 1} for i in range(n)
-        ])  # fmt: skip
 
-    def wins(i, n, j, m):
-        return "a is better" in judge(group("a", i, n), group("b", j, m))
+@functools.cache
+def chances_of_a_gap(n, m):
+    """`chance_of_such_a_gap` for every possible result of `n` and `m` trials with one task."""
+    if n > m:
+        return chances_of_a_gap(m, n).T
+    i, j = np.arange(n + 1)[:, None], np.arange(m + 1)[None]
+    steps, least = np.abs(np.round((i / n - j / m) * 1000)), np.abs(i / n - j / m) * 1000 - 1
+    ways = np.outer(*([float(math.comb(k, a)) for a in range(k + 1)] for k in (n, m)))
+    found = np.ones((n + 1, m + 1))
+    for good in range(n + m + 1):
+        a = np.arange(max(0, good - m), min(n, good) + 1)
+        step, likely = steps[a, good - a], ways[a, good - a] / math.comb(n + m, good)
+        order = np.argsort(step)
+        as_far = np.append(np.cumsum(likely[order][::-1])[::-1], 0.0)
+        found[a, good - a] = as_far[np.searchsorted(step[order], least[a, good - a])]
+    return found
 
-    def edges(n, m, before):
-        """For every number of successes of one model: up to how many of the other it wins."""
-        found = []
-        for i in range(n + 1):
-            j = min(m, before[min(i, len(before) - 1)]) if before else -1
-            while j < m and wins(i, n, j + 1, m):
-                j += 1
-            while j >= 0 and not wins(i, n, j, m):
-                j -= 1
-            found.append(j)
-        return found
 
-    open_, first, second = np.ones((1, 1)), [], []
-    for k in range(1, 201):
-        n, m = (k + 1) // 2, k // 2
-        after = np.zeros((n + 1, m + 1))
-        after[: open_.shape[0], : open_.shape[1]] += open_ / 2
-        after[-open_.shape[0] :, -open_.shape[1] :] += open_ / 2
-        open_ = after
-        if m >= 10:
-            first, second = edges(n, m, first), edges(m, n, second)
-            for i, j in enumerate(first):
-                open_[i, : j + 1] = 0
-            for j, i in enumerate(second):
-                open_[: i + 1, j] = 0
-    assert 0.03 < 1 - open_.sum() < 0.05
+def test_the_table_for_the_next_test_is_right():
+    chance = np.random.default_rng(3)
+    for n, m in chance.integers(ENOUGH_TRIALS, 60, (40, 2)):
+        i, j = chance.integers(0, n + 1), chance.integers(0, m + 1)
+        a, b = (
+            Group(x, [{"success": k < good, "task": "t", "model": x, "slower": 1}
+                      for k in range(of)])
+            for x, good, of in (("a", i, n), ("b", j, m))
+        )  # fmt: skip
+        assert chances_of_a_gap(n, m)[i, j] == pytest.approx(chance_of_such_a_gap(a, b, ["t"]))
+
+
+@pytest.mark.parametrize("share", [0.2, 0.4, 0.5])
+def test_no_order_of_the_trials_makes_a_winner_out_of_equal_models(share):
+    """No chance in here. Somebody looks after every single trial, and always gives the next one to
+    the model for which it helps most to find a winner. So no order and no blocks can be worse."""
+
+    def next_one(after, model):
+        """The mean of success and failure of one more trial with this model."""
+        worked, failed = (after[1:], after[:-1]) if model == 0 else (after[:, 1:], after[:, :-1])
+        return share * worked + (1 - share) * failed
+
+    after: dict[int, np.ndarray] = {}
+    for n in range(MOST, -1, -1):
+        row: dict[int, np.ndarray] = {}
+        for m in range(MOST, -1, -1):
+            here = np.zeros((n + 1, m + 1))
+            if n < MOST:
+                here = np.maximum(here, next_one(after[m], 0))
+            if m < MOST:
+                here = np.maximum(here, next_one(row[m + 1], 1))
+            if min(n, m) >= ENOUGH_TRIALS:
+                here[chances_of_a_gap(n, m) <= RARE] = 1
+            row[m] = here
+        after = row
+    assert 0.03 < after[0][0, 0] < 0.05
 
 
 @pytest.mark.parametrize("share", [0.5, 0.8])

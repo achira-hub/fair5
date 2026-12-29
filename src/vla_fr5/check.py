@@ -226,7 +226,12 @@ def _leader_state(report: Report, sample: LeaderSample) -> None:
 def _leader_weight(report: Report, leader: Leader, config: Config) -> None:
     """With a wrong weight, the UR3 sinks or rises as soon as it is loose. The program tells it the
     weight in the settings then, so that one has to be right."""
-    own, ours = leader.payload_kg(), config.leader.payload_kg
+    ours = config.leader.payload_kg
+    try:
+        own = leader.payload_kg()
+    except DriverError as e:
+        report.add("UR3 weight", FAILED, str(e))
+        return
     if ours is None:
         text = "leader.payload_kg is not set. Without it, the UR3 cannot be made loose"
         report.add("UR3 weight", WARNING, text)

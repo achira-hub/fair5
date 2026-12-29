@@ -1,8 +1,10 @@
 """Runs the control loop in its own process, so that nothing else can delay it.
 
-The hold-to-run pedal is read here too. A busy or frozen main process can then neither stop the FR5
-by accident nor keep it moving after the pedal is released. The UR3's freedrive lives here for the
-same reason: it needs a sign of life every 0.2 seconds, or the UR3 brakes with a protective stop.
+The hold-to-run pedal is read here too. A busy main process can then neither stop the FR5 by
+accident nor keep it moving after the pedal is released. One that hangs for longer than WATCHED_S
+stops it on purpose, because nobody would notice a fault or a request to stop. The UR3's freedrive
+lives here for the same reason: it needs a sign of life every 0.2 seconds, or the UR3 brakes with a
+protective stop.
 """
 
 from __future__ import annotations
@@ -38,6 +40,17 @@ from .worker import Worker
 halt: Any = None
 """A shared number, or None. If another process sets it to 1, every control process that was started
 from here stops in order, also while this process itself hangs. See web/jobs.py."""
+_running: list[ControlProcess] = []
+WATCHED_S = 1.0
+"""The program that started this one has to look at the FR5 at least this often. One that hangs, for
+example because its terminal is paused, notices no fault, no Ctrl+C and no `kill`."""
+
+
+def stop_all() -> None:
+    """Every control process of this program slows its FR5 down and ends. For signals: it only sets
+    a number, so it also works while the program waits for something at any other line."""
+    for control in list(_running):
+        control.stop_soon()
 
 
 class ControlProcess:
@@ -62,6 +75,7 @@ class ControlProcess:
         self._targets = SharedRecord(ctx, TARGET) if guide_period_s else None
         # Plain shared numbers. An Event has a lock inside, which a crashed process could keep.
         self._stop = ctx.RawValue("b", 0)
+        self._watched = ctx.RawValue("d", time.monotonic())
         self._resets = ctx.RawValue("i", 0)
         self._errors = ctx.SimpleQueue()
         self._details = ctx.SimpleQueue()
@@ -81,6 +95,7 @@ class ControlProcess:
                 self._targets,
                 guide_period_s,
                 self._stop,
+                self._watched,
                 halt,
                 self._resets,
                 self._errors,
@@ -89,6 +104,7 @@ class ControlProcess:
         )
 
     def __enter__(self) -> ControlProcess:
+        _running.append(self)
         self._process.start()
         deadline = time.monotonic() + 15
         try:
@@ -111,7 +127,18 @@ class ControlProcess:
         return self._process.is_alive()
 
     def snapshot(self) -> np.void | None:
+        """For whoever watches the FR5 and would end the session. If nobody asks for it for
+        WATCHED_S, the FR5 slows down."""
+        self._watched.value = time.monotonic()
         return self._snapshot.read()
+
+    def peek(self) -> np.void | None:
+        """The same for a thread. It goes on when the rest of the program hangs, so it does not
+        count."""
+        return self._snapshot.read()
+
+    def stop_soon(self) -> None:
+        self._stop.value = 1
 
     def send_target(self, q_rad: Array, go: bool, ok: bool = True) -> None:
         """Where the FR5 should go. Must be repeated at least every 0.1 s, or the FR5 stops. Without
@@ -130,7 +157,9 @@ class ControlProcess:
         return self._error
 
     def close(self) -> None:
-        self._stop.value = 1
+        self.stop_soon()
+        if self in _running:
+            _running.remove(self)
         self._process.join(timeout=10)
         if self._process.is_alive():
             # SIGTERM is handled below and still ends servo mode. Kill is the last resort.
@@ -152,29 +181,44 @@ class HoldInput:
 
     What counts is when the pedal itself last gave a sign of life. So a driver that hangs, or keeps
     giving its last value, looks like a released pedal after `max_age_s`.
+
+    Nothing gets lost between two looks of the control loop, however long it was busy: a release
+    counts even if the pedal is down again by then, and so does a silence.
     """
 
     def __init__(self, button: Button, max_age_s: float) -> None:
         self._button, self._max_age_s = button, max_age_s
         self._latest = (float("-inf"), False)
         self._was_released = False
+        self._releases = self._seen = 0
+        """How often it was found released, and how many of these the control loop knows of."""
         self.worker = Worker("hold input", 0.005, self._read)
 
     def _read(self) -> None:
         asked = time.monotonic()  # before the call, so that a slow answer counts as old
         sample = read_pedal(self._button)
-        t = min(asked, sample.t)
+        t, before = min(asked, sample.t), self._latest[0]
+        if t < before:  # it was measured before something that is known already
+            if sample.pressed:
+                return
+            t = before
+        if t - before > self._max_age_s:  # nobody knows what the foot did meanwhile
+            self._was_released = False
         self._latest = (t, sample.pressed)
-        if not sample.pressed and asked - t <= self._max_age_s:
-            self._was_released = True
+        if not sample.pressed:
+            self._releases += 1
+            if asked - t <= self._max_age_s:
+                self._was_released = True
 
     def held(self, now: float) -> bool:
+        releases = self._releases  # first, so that one that comes now is seen the next time
+        released, self._seen = releases != self._seen, releases
         t, pressed = self._latest
         if not now - t <= self._max_age_s:
             # Not only for later: `_read` may see a released pedal between this line and the next.
             self._was_released = False
             return False
-        return pressed and self._was_released
+        return pressed and self._was_released and not released
 
     def too_early(self, now: float) -> bool:
         """The pedal is down, but does not count. The operator has to be told."""
@@ -216,8 +260,8 @@ def _log_without_waiting() -> Callable[[], None]:
 
 
 def _run(
-    config, enable_motion, tested, snapshot, targets, guide_period_s, stop, halt, resets, errors,
-    details,
+    config, enable_motion, tested, snapshot, targets, guide_period_s, stop, watched, halt, resets,
+    errors, details,
 ) -> None:  # fmt: skip
     """`tested`: the robots that may move, by their versions. None if nothing real can move."""
     # Ctrl+C reaches every process in the terminal. The parent turns it into an orderly stop.
@@ -324,6 +368,7 @@ def _run(
                 limits=limits,
                 generation=generation,
                 held_too_early=hold.too_early,
+                watched=lambda now: now - watched.value <= WATCHED_S,
             )
             # Garbage collection can pause Python for many milliseconds.
             gc.collect()

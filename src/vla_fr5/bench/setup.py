@@ -70,6 +70,8 @@ class Bench:
     """Checked again after the checklist, which may have stayed open over night."""
     moved: bool = False
     """The FR5 got a command in this test."""
+    steered: bool = False
+    """In a test without motion: the UR3 was loose, and the person has steered with it."""
     facts: dict[str, Any] = field(default_factory=dict)
     """Goes into the verdict, however the test ends."""
 

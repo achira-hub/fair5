@@ -17,6 +17,8 @@ from transformers import PreTrainedTokenizerFast
 
 from vla_fr5_train.checks import ACTION, GRIPPER, MIN_RANGE_RAD, STATE, open_dataset
 from vla_fr5_train.prepare import (
+    LEFT_OUT,
+    NOTE,
     forgotten_in,
     pi05_stats,
     prepare,
@@ -223,6 +225,40 @@ def test_a_copy_that_is_used_again_does_not_hide_them_either(recording, pi05, tm
     assert "left out the episodes 2," in forgotten_in(copy)
     shutil.rmtree(source)  # on the GPU computer there may be only the copy
     assert forgotten_in(copy) == ""
+
+
+@pytest.mark.parametrize("text", ["", '{"episodes": [1', "[1, 2]", '{"episodes": "12"}'])
+def test_ticks_that_cannot_be_read_stop_the_preparation(recording, pi05, tmp_path, text):
+    """It looked like "nothing was left out", and the bad episodes went into the training."""
+    source = tmp_path / "cube"
+    shutil.copytree(recording, source)
+    (source / LEFT_OUT).write_text(text)
+    with pytest.raises(ValueError, match="cannot be read"):
+        prepare(pi05, source, tmp_path / "all", [])
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["cube"]
+
+
+def test_only_its_own_unfinished_copy_is_removed(recording, pi05, tmp_path, monkeypatch):
+    out, unfinished = tmp_path / "copy", tmp_path / ".copy.unfinished"
+    unfinished.mkdir()
+    (unfinished / "thesis.docx").write_text("important")
+    with pytest.raises(FileExistsError, match="is in the way"):
+        prepare(pi05, recording, out, [])
+    assert (unfinished / "thesis.docx").read_text() == "important" and not out.exists()
+    (elsewhere := tmp_path / "elsewhere").mkdir()
+    unfinished.rename(tmp_path / "moved")
+    unfinished.symlink_to(elsewhere)
+    with pytest.raises(FileExistsError, match="is in the way"):
+        prepare(pi05, recording, out, [])
+    unfinished.unlink()
+
+    with monkeypatch.context() as patch:  # the power fails in the middle
+        patch.setattr("vla_fr5_train.prepare.write_stats", lambda *_: 1 / 0)
+        with pytest.raises(ZeroDivisionError):
+            prepare(pi05, recording, out, [])
+    assert (unfinished / "dataset").is_dir() and not out.exists()
+    prepare(pi05, recording, out, [])
+    assert out.is_dir() and not unfinished.exists() and (out / NOTE).is_file()
 
 
 def test_a_damaged_episode_can_be_left_out(make_dataset, pi05, tmp_path):

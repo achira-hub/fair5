@@ -4,9 +4,11 @@ After the [first](REVIEW.md), [second](REVIEW_2.md), [third](REVIEW_3.md) and [f
 
 We repeated the experiment for every point before we changed anything. **All 24 results came out as reported.** 19 were right as written. 5 were partly right (1, 7, 13, 22 and 23, explained below). None was wrong. 22 are repaired in the program. One needs a GPU (23), and one was about the copy on GitHub (24).
 
-After the repairs, all 1166 tests of the main program and all 100 of the training part pass. So do all 48 tests on the makers' simulated controllers, with FR5 firmware 3.7.8 and with 3.8.3. 48 of the new rules were also taken back one at a time in a copy, and the tests noticed every one. Nothing was tried on real robots.
+After the repairs, all 1167 tests of the main program and all 100 of the training part pass. So do all 48 tests on the makers' simulated controllers, with FR5 firmware 3.7.8 and with 3.8.3. 48 of the new rules were also taken back one at a time in a copy, and the tests noticed every one. Nothing was tried on real robots.
 
 **This program is not ready to move a real FR5 near people, and software alone cannot make it so.** The reviewer is right about that, see [what no software can replace](#what-no-software-can-replace).
+
+**Later we found that not all of this holds.** The [sixth review](REVIEW_6.md#claims-of-the-fifth-review-that-were-wrong) showed that the repairs 1, 6, 10, 11, 13, 16, 19, 20, 21 and 22 were not complete. What is written about them below is what we believed then. They are repaired now.
 
 "Test" names a test without `test_`. Its file is in brackets, also without `test_`.
 
@@ -58,10 +60,15 @@ After the repairs, all 1166 tests of the main program and all 100 of the trainin
 
 **24. The copy on GitHub was older.** At the time of the review it held neither these repairs nor those of the fourth review. They were put there together with this file. **Nobody should calibrate or connect a robot with a copy in which this file is missing.** Whoever has an older copy needs `git pull` first.
 
-## Two claims of ours that were wrong
+## Found afterwards
+
+An automatic security check of the finished repairs found one more. The page has one key in its address and another one for the buttons (number 34 of the [fourth review](REVIEW_4.md)). But the cookie held the same key as the address, and the browser shows a cookie to every program on 127.0.0.1 that it visits. **So such a program could trade the cookie for the button key**, and then press buttons. We repeated it: it worked. The cookie now has a key of its own, which opens nothing else: whoever_sees_the_cookie_gets_no_other_key (web). The pedal, the limits and the lock on real motion were never affected.
+
+## Three claims of ours that were wrong
 
 - The [third review](REVIEW_3.md) said that a winner between two equal models appears in fewer than 5% of all cases. It was 5.8%, see 19.
 - The [fourth review](REVIEW_4.md) said that every setting that matters is kept with each trial. The tool was, but the cameras and the gripper were not, see 18.
+- The fourth review said that no other port can read the key for the buttons. It could not read it, but it could get it, see above.
 
 ## What no software can replace
 

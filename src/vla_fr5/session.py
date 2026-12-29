@@ -234,7 +234,7 @@ class TeleopSession:
             raise DriverError(f"the gripper button has given no sign of life for {age:.1f} s")
 
     def _replay_gripper(self) -> None:
-        snapshot = self.control.snapshot()
+        snapshot = self.control.peek()
         if snapshot is None or self._gripper_input is None:
             return
         opening = self._gripper_input(snapshot)

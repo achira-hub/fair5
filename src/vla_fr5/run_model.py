@@ -159,6 +159,8 @@ def run_model(
     if isinstance(starts, Path):
         starts = read_start_poses(starts, config.tasks)
     asked, config = config, model_config(config, enable_motion, slower)
+    if enable_motion and not drivers.is_mock(config.follower.driver):
+        drivers.check_model_address(config)  # before anybody there hears from this program
     model = drivers.make_model(config, robot, slower)
     with ExitStack() as stack:
         stack.callback(model.close)
@@ -201,7 +203,7 @@ def run_model(
             TeleopSession(
                 config,
                 enable_motion,
-                lambda _: guide.opening,
+                guide.opening_now,
                 guide_period_s=slower / config.dataset.fps,
             )
         )
@@ -300,6 +302,12 @@ class Guide:
         self._got_to = 0
         """The number of the target that the FR5 has reached. It never goes back."""
 
+    def opening_now(self, snapshot: np.void) -> float | None:
+        """For the thread of the gripper, with the newest state of the arm. An answer may come after
+        the pedal was released: then the gripper keeps what it has, like the arm."""
+        moves = State(int(snapshot["state"])) is State.FOLLOWING and bool(snapshot["hold"])
+        return self.opening if moves else None
+
     def step(
         self,
         allowed: bool,
@@ -312,6 +320,7 @@ class Guide:
         """The next target, in radians. The model decides only while `allowed`."""
         if allowed and not self._moving:
             self._model.start(task)
+            self.opening = None  # nothing that was meant for the trial before
             self.waits, self._waiting = 0, True  # the first wait is normal
             self._steps = 0
             self._given.clear()

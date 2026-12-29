@@ -45,6 +45,8 @@ ever removed or put back: it belongs to somebody."""
 NO_SENSOR = "the command of one step before, there is no sensor"
 PLUGS = {"port", "device", "address", "ip", "host", "path", "url"}
 """Options of a gripper that only say where it is plugged in. That may change every day."""
+HALF_VIDEO = re.compile(r"observation\.images\..+_(\d{3,}|streaming)\.mp4")
+"""A video that LeRobot has not yet put in its place."""
 SAME_TOOL_MM = 5.0
 ENCODER_THREADS = 2
 """The rest of the processor is for the control loop, which also runs while an episode is saved."""
@@ -97,7 +99,8 @@ class Store:
         # Beside the dataset, so that every program finds the same one, whatever its settings.
         try:
             self.root.parent.mkdir(parents=True, exist_ok=True)
-            self._lock = open(self.root.with_name(f".{self.root.name}.lock"), "w")
+            # "a" and not "w": a file with this name may be somebody else's, and "w" would empty it.
+            self._lock = open(self.root.with_name(f".{self.root.name}.lock"), "a")
         except OSError as e:
             raise StoreError(
                 f"this program may not write in {self.root.parent}: {e.strerror}. Choose a folder "
@@ -378,10 +381,11 @@ class Store:
 
     def _temporary(self) -> list[Path]:
         """LeRobot makes its videos in folders like tmp3k9_x2ab. A crash leaves them behind. A
-        person may use such names too."""
+        person may use such names too, so what is in there must have LeRobot's names as well."""
         return [
             folder for folder in self.root.glob("tmp????????")
-            if folder.is_dir() and all(f.suffix in (".mp4", ".txt") for f in folder.iterdir())
+            if folder.is_dir() and not folder.is_symlink()
+            and all(HALF_VIDEO.fullmatch(f.name) and f.is_file() for f in folder.iterdir())
         ]  # fmt: skip
 
     def _check_saved(self, number: int) -> None:
@@ -445,6 +449,8 @@ def _what_changed(
             return found
 
         tool = get("workspace", "tool_offset_mm")
+        if not (tool and any(tool)):  # zero: nothing is mounted there, or nobody has entered it yet
+            tool = [0.0, 0.0, 0.0] if get("workspace", "no_tool") else None
         return {
             "the FR5": robots.get("generation") or None,  # empty: it was not known
             "the speed limit": get("motion", "max_speed_deg_s"),
@@ -453,7 +459,7 @@ def _what_changed(
             "the driver of the gripper": get("gripper", "driver"),
             "the type of the gripper": get("gripper", "type"),
             "the options of the gripper": lasting(get("gripper", "options")),
-            "the length of the tool": tool if tool and any(tool) else None,  # zero: not entered yet
+            "the length of the tool": tool,
             "the behaviour of the gripper input": get("inputs", "gripper", "behaviour"),
             **{f"the picture rate of {n}": get("cameras", n, "fps") for n in config.cameras},
             **{f"the driver of camera {n}": get("cameras", n, "driver") for n in config.cameras},
@@ -464,9 +470,11 @@ def _what_changed(
         }
 
     before: dict[str, Any] = {}
-    for session in sessions:  # the last value that is known. An older recording may lack some
+    for session in sessions:
+        # The first value that is known. Compared with the last one, a tool could grow by a little
+        # every day, and nobody would ever hear of it. An older recording may lack some.
         known = facts(session.get("config") or {}, session.get("robots") or {})
-        before |= {k: v for k, v in known.items() if v is not None}
+        before = {k: v for k, v in known.items() if v is not None} | before
     now = facts(config.to_dict(), robots)
     return [
         f"{k} was {before[k]}, and is {v} now"

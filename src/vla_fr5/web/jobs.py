@@ -11,6 +11,7 @@ import logging
 import multiprocessing as mp
 import os
 import queue
+import secrets
 import signal
 import threading
 import time
@@ -248,9 +249,9 @@ def _tried(name: str, bench: Bench, talk: Talk) -> bool:
 def _attempt(name: str, bench: Bench, talk: Talk) -> Verdict:
     try:
         verdict = tests.run(name, bench, talk)
-        return _stopped(talk, verdict.data) if talk.stopped() else verdict
+        return _stopped(name, bench, talk, verdict.data) if talk.stopped() else verdict
     except Stopped:
-        return _stopped(talk, {})
+        return _stopped(name, bench, talk, {})
     except EXPECTED as e:
         return Verdict("fail", str(e), {"tried": _tried(name, bench, talk)})
     except Exception as e:
@@ -258,11 +259,22 @@ def _attempt(name: str, bench: Bench, talk: Talk) -> Verdict:
         return Verdict("fail", f"This is a fault in the program: {type(e).__name__}: {e}")
 
 
-def _stopped(talk: Talk, data: dict[str, Any]) -> Verdict:
-    """Stop ends a test. It must not hide what was already seen to be wrong."""
+def _stopped(name: str, bench: Bench, talk: Talk, data: dict[str, Any]) -> Verdict:
+    """Stop ends a test. It must not hide what was already seen to be wrong.
+
+    Whoever presses Stop while an arm moves may have seen something. So an older pass does not
+    outlive that: `again` says that this test has to be done once more. See `History`."""
+    test = tests.BY_NAME[name]
+    began = bench.moved if test.covers else bench.steered if test.loose else name == "stops"
+    data = {**data, "again": began}
     if wrong := [r["name"] for r in talk.results if r["status"] == "fail"]:
         return Verdict("fail", f"Not right: {', '.join(wrong)}. Stopped before the end.", data)
-    return Verdict("skip", "Stopped before the end.", data)
+    text = "Stopped before the end."
+    if began and name == "stops":
+        text += " What it had not finished has to be tested once more today."
+    elif began:
+        text += " An arm was moving already, so this test has to be passed once more."
+    return Verdict("skip", text, data)
 
 
 class Job:
@@ -272,6 +284,10 @@ class Job:
         """`run`: the name of this run in the record of all tests."""
         self.name, self.tested, self.params = name, bench.config, dict(bench.params)
         self.run = run
+        self.id = secrets.token_hex(8)
+        """Another one for every test, so that an answer to one never counts for the next."""
+        self.question = 0
+        """The number of the question that is open now. Every test begins to count at 1."""
         self.began = time.monotonic()
         self.events: list[dict[str, Any]] = []
         """Everything except live values, in order."""
@@ -315,7 +331,8 @@ class Job:
         self._beat.value = time.monotonic()
 
     def press(self, question: int, key: str, checked: int = 0) -> None:
-        """`checked`: how many points of the checklist are ticked."""
+        """`checked`: how many points of the checklist are ticked. The caller has made sure that
+        this test was meant."""
         self._tell((question, key, checked))
 
     def stop(self) -> None:
@@ -374,6 +391,9 @@ class Job:
                         self.pictures[message["name"]] = (number, message["data"])
                     case "done":
                         done = message
+                    case "now":
+                        self.question = message["id"]
+                        self.events.append(message)
                     case _:
                         self.events.append(message)
         except (EOFError, OSError):

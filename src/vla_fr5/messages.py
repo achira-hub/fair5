@@ -19,6 +19,8 @@ _TEXT = {
     Reason.TOOL_SPEED: "The tool would have moved too fast. Move more slowly.",
     Reason.WORKSPACE: "The tool reached the edge of the workspace.",
     Reason.NOT_WANTED: "Nothing asks for motion now, so the pedal does nothing.",
+    Reason.NOT_WATCHED: "This program did not look at the FR5 for a second, so the FR5 stopped. "
+    "Was its terminal paused, or is the computer too busy? Release the pedal, then hold it again.",
     Reason.MISALIGNED: "The arms are not lined up.",
     Reason.TARGET_OUTSIDE: "The UR3 pose is outside the FR5 joint limits.",
     Reason.FOLLOWER_OUTSIDE: "The FR5 is outside its allowed joint range. Move it back with its "

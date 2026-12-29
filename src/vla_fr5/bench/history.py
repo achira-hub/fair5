@@ -90,8 +90,10 @@ class History:
         """A test that was not finished counts as nothing, but its lines are kept. `joints` were
         meant to move. If the test failed, none of them counts as tested any more.
 
-        A test that ended before anything was tried is no failure: `verdict.data["tried"]`."""
-        self._compare_hardware(verdict.data.get("hardware") or {})
+        A test that ended before anything was tried is no failure: `verdict.data["tried"]`. One that
+        was stopped by a person is none either, but takes back what was passed before if it had
+        begun in earnest: `verdict.data["again"]`."""
+        self._compare_hardware(verdict.data.get("hardware") or {}, run)
         status = verdict.status if verdict.data.get("tried", True) else "skip"
         line = {
             "time": _now(), "test": name, "status": status, "summary": verdict.summary,
@@ -100,15 +102,16 @@ class History:
             "tested": verdict.data.get("tested") or {}, "part": verdict.data.get("part") or "",
             "model": verdict.data.get("model"), "hardware": verdict.data.get("hardware"),
             "run": run, "slower": verdict.data.get("slower"),
+            "again": bool(verdict.data.get("again")),
         }  # fmt: skip
         append_line(self.path, plain(line))
 
-    def _compare_hardware(self, now: dict[str, str]) -> None:
+    def _compare_hardware(self, now: dict[str, str], run: str) -> None:
         """A robot with another model or firmware is another robot for every test."""
         before = self.robots()
         for name, version in now.items():
             if version and before.get(name) and before[name] != version:
-                self.exchanged(f"the {name} was {before[name]}, and is {version} now")
+                self.exchanged(f"the {name} was {before[name]}, and is {version} now", run)
 
     def robots(self) -> dict[str, str]:
         """Model and firmware of the robots that the tests which count now were done with."""
@@ -117,9 +120,11 @@ class History:
             found |= {name: v for name, v in (line.get("hardware") or {}).items() if v}
         return found
 
-    def exchanged(self, what: str) -> None:
-        """A robot, the gripper or a tool was exchanged, so nothing that was tested counts now."""
-        append_line(self.path, {"time": _now(), "test": EXCHANGED, "summary": what})
+    def exchanged(self, what: str, run: str = "") -> None:
+        """A robot, the gripper or a tool was exchanged, so nothing that was tested counts now.
+        `run`: the test that has noticed it. It was done with the new one already."""
+        line = {"time": _now(), "test": EXCHANGED, "summary": what, "run": run}
+        append_line(self.path, line)
 
     def lines(self) -> list[dict[str, Any]]:
         """The page asks for them often, so they are read again only after a change."""
@@ -152,13 +157,18 @@ class History:
 
     def _in_order(self) -> list[dict[str, Any]]:
         """A good result counts from when its test began, and a bad one from when it came. So if two
-        runs of one test overlap, the older one never overrules what the newer one has found."""
+        runs of one test overlap, the older one never overrules what the newer one has found. And a
+        test that began before the hardware was exchanged says nothing about the new one."""
         lines = self.lines()
         began = {line["run"]: i for i, line in enumerate(lines) if line.get("open")}
         placed = []
         for here, line in self._finished(lines):
             at, first = here, began.get(line.get("run") or "", here)
-            if any(x.get("test") == line.get("test") for x in lines[first + 1 : here]):
+            if any(
+                x.get("test") == line.get("test")
+                or (x.get("test") == EXCHANGED and x.get("run") != line.get("run"))
+                for x in lines[first + 1 : here]
+            ):
                 if line.get("status") == "fail":  # what was good in it is too old
                     bad = [r for r in line.get("results", []) if r["status"] == "fail"]
                     line = {**line, "results": bad}
@@ -189,7 +199,8 @@ class History:
             if line.get("open"):  # nobody knows which part of it went wrong
                 good -= {*DAILY} if test.name == "stops" else {test.name}
                 continue
-            if test.name == "stops" and line["status"] == "fail":  # it ended before these
+            if test.name == "stops" and (line["status"] == "fail" or line.get("again")):
+                # It ended before these.
                 good -= {*DAILY} - {r["name"] for r in line["results"]}
             if line["settings"] != now.of(test):  # what went wrong counts with every setting
                 good -= {r["name"] for r in line["results"] if r["status"] == "fail"}
@@ -212,7 +223,8 @@ class History:
         found: dict[str, dict[str, Any]] = {}
         now = _Settings(config)
         for test, line in self._usable():
-            if line["status"] == "skip" or line.get("part"):
+            again = line.get("again") and test.loose  # for the others, see `tested`, `passed_on`
+            if (line["status"] == "skip" and not again) or line.get("part"):
                 continue
             other = line.get("model") != model and not line.get("open")
             if model is not None and test.model and other:
@@ -231,7 +243,7 @@ class History:
         for test, line in self._usable():
             if test.name != name:
                 continue
-            if line["status"] == "fail":
+            if line["status"] == "fail" or line.get("again"):
                 for joint in line.get("joints") or range(1, 7):
                     found.pop(int(joint), None)
             elif line["status"] in PASSED and line["settings"] == now.of(test):

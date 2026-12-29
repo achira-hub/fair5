@@ -168,6 +168,9 @@ class Loose:
     def isConnected(self):
         return not self.silent
 
+    def disconnect(self):
+        pass
+
     def getTimestamp(self):
         return 5.0 if self.silent else time.monotonic()
 
@@ -199,6 +202,58 @@ def test_an_arm_that_may_still_be_loose_is_never_called_locked(quick, line, why)
     freedrive._rc = freedrive._rx = line()
     with pytest.raises(DriverError, match=f"{why}(?s:.*)KEEP HOLDING IT"):
         freedrive.end()
+
+
+class Lost(Loose):
+    """The line breaks while the hand-guiding ends. Nobody hears any more whether it did."""
+
+    def stopScript(self):
+        self.silent = True
+
+
+class LostAfterOnePacket(Loose):
+    """It is there while somebody asks for the time, and gone at the next question."""
+
+    def getRobotStatus(self):
+        self.silent = True
+        return 0
+
+
+class Timeless(Loose):
+    """The status says that it is stiff, but no time belongs to it, so it may be an old one."""
+
+    def getTimestamp(self):
+        return float("nan") if self.stopped else time.monotonic()
+
+    def getRobotStatus(self):
+        return 0 if self.stopped else ur3.HAND_GUIDING_BIT
+
+
+class Backwards(Timeless):
+    def getTimestamp(self):
+        return -time.monotonic() if self.stopped else time.monotonic()
+
+
+class Raises(Loose):
+    def stopScript(self):
+        self.stopped = True
+        raise RuntimeError("end_teach_mode: the script is not running")
+
+
+@pytest.mark.parametrize("line", [Lost, LostAfterOnePacket, Timeless, Backwards, Raises])
+def test_only_a_new_word_of_the_ur3_proves_that_it_is_stiff(quick, line):
+    freedrive = Ur3Freedrive("192.0.2.10")
+    freedrive._rc = freedrive._rx = line()
+    with pytest.raises(DriverError, match=r"did not confirm(?s:.*)KEEP HOLDING IT"):
+        freedrive.end()
+
+
+def test_a_failed_call_does_not_matter_once_the_ur3_says_that_it_is_stiff(quick):
+    """The person would hold on for nothing, and learn to ignore the warning."""
+    freedrive = Ur3Freedrive("192.0.2.10")
+    freedrive._rc = freedrive._rx = Raises(stiff_after_s=0.15)
+    freedrive.end()
+    assert freedrive._rc.stopped
 
 
 def test_the_ur3_may_need_a_moment_to_become_stiff(quick):

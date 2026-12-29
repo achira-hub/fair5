@@ -418,6 +418,7 @@ def rehearsal(b: Bench, talk: Talk) -> Verdict:
                 talk.result("Fault", "warn", session_live(config, s, 0.0)["why"])
                 session.control.reset_fault()
             if state is State.FOLLOWING:
+                b.steered = True
                 recent[:] = [x for x in recent if x[0] > now - MOVING_S]
                 recent.append((now, np.degrees(s["leader_rad"])))
                 if began is None:

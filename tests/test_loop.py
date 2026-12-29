@@ -1,15 +1,17 @@
 """The loop with mocks and a made-up clock: servo mode always ends, whatever goes wrong."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from vla_fr5.controller import Reason, State
 from vla_fr5.dry_run import DryRunFollower
-from vla_fr5.interfaces import DriverError
+from vla_fr5.interfaces import ButtonSample, DriverError
 from vla_fr5.loop import ControlLoop
 from vla_fr5.mocks import MockFollower, MockLeader
+from vla_fr5.process import HoldInput
 
 
 class Bench:
@@ -375,6 +377,136 @@ def test_what_the_fr5_follows_is_lost_while_it_enters_servo_mode(bench, monkeypa
     monkeypatch.setattr(bench.robot, "servo_start", slow_start)
     assert sent_after_start(bench, monkeypatch) == []
     assert bench.snapshots[-1]["reason"] is Reason.LEADER_STALE
+
+
+@pytest.mark.parametrize(
+    ("hand_deg", "reason"),
+    [(2.9, Reason.SHUTDOWN), (3.1, Reason.MISALIGNED), (12.0, Reason.MISALIGNED)],
+)
+def test_the_hand_goes_on_while_the_fr5_enters_servo_mode(bench, monkeypatch, hand_deg, reason):
+    """The arms were lined up at the press. The FR5 may close at most 3 degrees by itself."""
+    start = bench.robot.servo_start
+    bench.leader.wave_deg = 0
+
+    def slow_start(period_s):
+        start(period_s)
+        bench.now += 0.3
+        bench.leader.pose_deg[0] += hand_deg
+
+    monkeypatch.setattr(bench.robot, "servo_start", slow_start)
+    last = bench.run()
+    assert last["state"] is State.IDLE and last["reason"] is reason
+    assert bool(bench.robot.sent) is (reason is Reason.SHUTDOWN)
+    assert bench.robot.calls == ["connect", "servo_start", "servo_end"]  # and no second try
+    assert last["target_deg"][0] - last["follower_deg"][0] == pytest.approx(
+        0 if bench.robot.sent else hand_deg, abs=0.05
+    )
+
+
+def test_the_tool_would_leave_the_joint_limits_when_servo_mode_is_ready(bench, monkeypatch):
+    start = bench.robot.servo_start
+    bench.leader.wave_deg = 0
+    limits = bench.loop.controller.limits
+
+    def slow_start(period_s):
+        start(period_s)
+        limits.high[0] = bench.robot.q_deg[0] - 1
+
+    monkeypatch.setattr(bench.robot, "servo_start", slow_start)
+    assert sent_after_start(bench, monkeypatch) == []
+    assert bench.snapshots[-1]["reason"] is Reason.TARGET_OUTSIDE
+
+
+# --- the foot, with the real reader of the pedal between it and the loop
+
+
+class Foot:
+    """Gives the readings of a pedal to `HoldInput` at moments that the test chooses."""
+
+    def __init__(self, bench, monkeypatch):
+        self.bench, self._sample = bench, None
+        monkeypatch.setattr("time.monotonic", lambda: bench.now)
+        bench.loop._slept = lambda: 0.0  # it compares the clock with another one
+        self.hold = HoldInput(SimpleNamespace(read=lambda: self._sample), max_age_s=0.1)
+        self.moves = lambda now: self.reads(now, bench.cycle >= 5)
+        bench.loop._read_hold = self._look
+
+    def reads(self, t, pressed):
+        self._sample = ButtonSample(pressed, t)
+        self.hold._read()
+
+    def _look(self, now):
+        self.moves(now)
+        return self.hold.held(now)
+
+
+@pytest.mark.parametrize("what", ["short release", "old press after a release", "steady release"])
+def test_no_release_is_ever_missed(bench, monkeypatch, what):
+    """The loop looks every 8 ms, and the pedal is read every 5 ms. Once the foot was up, the FR5
+    stops and waits for a new press, whatever the pedal says next."""
+    foot = Foot(bench, monkeypatch)
+
+    def moves(now):
+        if bench.cycle < 40:
+            foot.reads(now, bench.cycle >= 5)
+        elif what == "short release":
+            if bench.cycle == 40:
+                foot.reads(now - 0.005, False)
+            foot.reads(now, True)
+        else:
+            foot.reads(now, False)
+            if what == "old press after a release":
+                foot.reads(now - 0.03, True)
+
+    foot.moves = moves
+    last = bench.run()
+    assert last["state"] is State.IDLE and last["reason"] is Reason.RELEASED
+    assert bench.robot.calls == ["connect", "servo_start", "servo_end"]
+    assert len(bench.robot.sent) < 80
+
+
+def test_a_new_press_after_a_short_release_goes_on(bench, monkeypatch):
+    foot = Foot(bench, monkeypatch)
+    foot.moves = lambda now: foot.reads(now, not (bench.cycle < 5 or 40 <= bench.cycle < 120))
+    bench.run()
+    assert bench.robot.calls.count("servo_start") == 2
+
+
+@pytest.mark.parametrize("back", [True, False])
+def test_a_pedal_that_was_silent_while_servo_mode_began_needs_a_new_press(bench, monkeypatch, back):
+    foot, start = Foot(bench, monkeypatch), bench.robot.servo_start
+
+    def slow_start(period_s):
+        start(period_s)
+        bench.now += 0.3
+        foot.reads(bench.now, back)
+        foot.moves = lambda now: foot.reads(now, back)
+
+    monkeypatch.setattr(bench.robot, "servo_start", slow_start)
+    assert sent_after_start(bench, monkeypatch) == []
+    assert bench.robot.calls == ["connect", "servo_start", "servo_end"]
+    assert bench.snapshots[-1]["state"] is State.IDLE
+
+
+def test_a_program_that_no_longer_looks_stops_the_fr5(bench):
+    """It would not notice a fault, Ctrl+C or `kill` either."""
+    bench.loop._watched = lambda now: not 100 <= bench.cycle < 200
+    last = bench.run()
+    assert last["reason"] is Reason.NOT_WATCHED and last["state"] is State.IDLE
+    assert bench.robot.calls == ["connect", "servo_start", "servo_end"]  # and needs a new press
+    assert 90 < len(bench.robot.sent) < 150
+
+
+def test_nobody_looks_when_servo_mode_is_ready(bench, monkeypatch):
+    start = bench.robot.servo_start
+
+    def slow_start(period_s):
+        start(period_s)
+        bench.loop._watched = lambda now: False
+
+    monkeypatch.setattr(bench.robot, "servo_start", slow_start)
+    assert sent_after_start(bench, monkeypatch) == []
+    assert bench.snapshots[-1]["reason"] is Reason.NOT_WATCHED
 
 
 def sent_after_start(bench, monkeypatch) -> list:

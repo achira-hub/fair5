@@ -22,7 +22,7 @@ tool. So wherever it is, it can always stop within the limits.
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum
 
 import numpy as np
@@ -65,6 +65,7 @@ class Reason(IntEnum):
     WORKSPACE = 4
     TOOL_SPEED = 5
     NOT_WANTED = 6
+    NOT_WATCHED = 7
     # Refused to start.
     MISALIGNED = 10
     TARGET_OUTSIDE = 11
@@ -166,7 +167,9 @@ class FollowController:
         hold: bool,
         lateness_s: float = 0.0,
         shutdown: bool = False,
+        watched: bool = True,
     ) -> Output:
+        """`watched`: the program that would end the session still looks at the FR5."""
         newly_pressed = hold and not self._was_held
         self._was_held = hold
         target = self._target(leader, follower)
@@ -175,6 +178,8 @@ class FollowController:
             refusal = self._why_not_start(now, leader, follower, target)
             if self._computer_hung(refusal, lateness_s):
                 refusal = Reason.DEADLINE  # a computer that hangs just now is no time to begin
+            if refusal is Reason.NONE and not watched:
+                refusal = Reason.NOT_WATCHED
             self.reason = refusal
             if refusal is Reason.NONE:
                 self._start(follower.q_deg, target)
@@ -192,7 +197,7 @@ class FollowController:
                 self._limiter.halt()
                 self._last_move = np.zeros(6)
             if self.state is State.FOLLOWING:
-                self._follow(now, leader, target, hold, lateness_s, shutdown)
+                self._follow(now, leader, target, hold, lateness_s, shutdown, watched)
             else:
                 self._keep_stopping()
             if self.servo_on and not self._command_is_safe():
@@ -225,6 +230,10 @@ class FollowController:
             return problem
         if not leader.wanted:
             return Reason.NOT_WANTED
+        return self._why_not_from_here(follower, target)
+
+    def _why_not_from_here(self, follower: FollowerSample, target: Array) -> Reason:
+        """What depends only on where both arms stand."""
         if (self.limits.outside(target) & self._active).any():
             return Reason.TARGET_OUTSIDE
         if self.limits.outside(follower.q_deg).any():
@@ -260,6 +269,7 @@ class FollowController:
         hold: bool,
         lateness_s: float,
         shutdown: bool,
+        watched: bool,
     ) -> None:
         fault = self._leader_problem(now, leader)
         if fault is Reason.NONE and self._deadlines_missed(now, lateness_s):
@@ -272,6 +282,8 @@ class FollowController:
             self._begin_stop(Reason.RELEASED)
         elif not leader.wanted:
             self._begin_stop(Reason.NOT_WANTED)
+        elif not watched:
+            self._begin_stop(Reason.NOT_WATCHED)
         elif np.max(np.abs(target - self._command)) > self._safety.max_leader_gap_deg:
             self._begin_stop(Reason.LEADER_GAP)
         else:
@@ -385,6 +397,14 @@ class FollowController:
         if not np.max(np.abs(follower.q_deg - self._command)) <= STILL_THERE_DEG:
             return Reason.TRACKING
         return Reason.NONE
+
+    def may_still_start(
+        self, out: Output, leader: LeaderSample, follower: FollowerSample
+    ) -> tuple[Output, Reason]:
+        """The same questions as at the press, asked again right before the first command, and the
+        output with where the leader points now."""
+        target = self._target(leader, follower)
+        return replace(out, target_deg=target), self._why_not_from_here(follower, target)
 
     def _deadlines_missed(self, now: float, lateness_s: float) -> bool:
         if lateness_s > self._safety.deadline_miss_s:

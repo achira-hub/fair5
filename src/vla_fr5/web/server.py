@@ -2,9 +2,9 @@
 
 It uses only Python's own web server, and listens only on this computer. Every request needs a key
 that is part of the address shown in the terminal, so that no other user of this computer and no
-other web page can press a button here. The browser keeps that key as a cookie, and it sends cookies
-to every port of this computer. So a button needs a second key as well, which only pages of this
-very address can read.
+other web page can press a button here. The browser remembers with a cookie that it was let in, and
+it sends cookies to every port of this computer. So the cookie has a key of its own, which does not
+open the address, and a button needs one more, which only pages of this very address can read.
 
 The page is never what stops the FR5. That is the pedal, and above all the emergency stop. But if
 the page is closed or frozen, a test that moves the FR5 or makes the UR3 loose ends by itself.
@@ -302,7 +302,7 @@ class Page:
             self._write_down(job, job.verdict)
 
     def _write_down(self, job: Job, v: dict[str, Any]) -> None:
-        wanted = ("model", "tested", "part", "hardware", "tried", "slower")
+        wanted = ("model", "tested", "part", "hardware", "tried", "slower", "again")
         kept = {k: v["data"][k] for k in wanted if k in v["data"]}
         try:
             verdict = Verdict(v["status"], v["summary"], kept)
@@ -355,7 +355,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._meant_for_this_page():
             return False
         cookie = SimpleCookie(self.headers.get("Cookie", ""))
-        given, key = cookie.get(f"vla_fr5_{self._port()}"), self._door.key
+        given, key = cookie.get(f"vla_fr5_{self._port()}"), self._door.cookie_key
         if given is None or not same(given.value, key):
             return False
         self._shown = key
@@ -383,9 +383,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self._meant_for_this_page():
             return self._refuse()
         if url.path == "/" and (keys := self._door.opens(query.get("key", ""))):
-            key, press_key = keys
+            cookie_key, press_key = keys
             self.send_response(303)
-            cookie = f"vla_fr5_{port}={key}; HttpOnly; SameSite=Strict; Path=/"
+            cookie = f"vla_fr5_{port}={cookie_key}; HttpOnly; SameSite=Strict; Path=/"
             self.send_header("Set-Cookie", cookie)
             # Behind the #, so that the browser sends it nowhere. The page keeps it for itself.
             self.send_header("Location", f"/#key={press_key}")
@@ -443,7 +443,7 @@ class Handler(BaseHTTPRequestHandler):
         self.connection.settimeout(STRANGER_S)
         body = self.rfile.read(int(length))
         self.connection.settimeout(None)
-        if not same(self._shown, self._door.key) or not self._may_press():
+        if not same(self._shown, self._door.cookie_key) or not self._may_press():
             return self._refuse()  # the key has changed while somebody held the rest back
 
         def act() -> dict[str, Any]:
@@ -466,8 +466,14 @@ class Handler(BaseHTTPRequestHandler):
                 page.start(str(sent.get("test")), dict(sent.get("params") or {}), tab)
             case "/api/press":
                 if job:
+                    # A slow connection can bring the answer to a test that is long over, and the
+                    # next one has a question with the same number. It must not start anything, nor
+                    # make that old tab the one that keeps the new test going.
+                    question = int(sent["id"])
+                    if str(sent.get("run")) != job.id or question != job.question:
+                        raise ConfigError("this question is not open any more")
                     page.works_in(tab)
-                    job.press(int(sent["id"]), str(sent["key"]), int(sent.get("checked", 0)))
+                    job.press(question, str(sent["key"]), int(sent.get("checked", 0)))
             case "/api/stop":
                 page.panel["pedal"] = 0.0
                 if job:
@@ -567,12 +573,12 @@ class Handler(BaseHTTPRequestHandler):
             page.viewers += 1
         job, count, live, panel, sent = None, 0, -1, None, 0.0
         try:
-            while not page._closing.is_set() and self._door.key == key:
+            while not page._closing.is_set() and self._door.cookie_key == key:
                 out: dict[str, Any] = {}
                 now = time.monotonic()
                 if page.job is not job:
                     job, count, live = page.job, 0, -1
-                    out["test"] = job.name if job else None
+                    out["test"], out["run"] = (job.name, job.id) if job else (None, None)
                     out["dry"] = bool(job and job.params.get("dry"))
                 if job:
                     if len(job.events) > count:
@@ -607,8 +613,8 @@ class Server(ThreadingHTTPServer):
     def __init__(
         self, page: Page, port: int, warn: Callable[[str], object] = lambda text: None
     ) -> None:
-        self.page, self.key = page, secrets.token_urlsafe(16)
-        self.press_key = secrets.token_urlsafe(16)
+        self.page = page
+        self._new_keys()
         self._strangers: dict[socket.socket, float] = {}
         self._at_the_door = threading.Lock()
         self._once, self._warn = secrets.token_urlsafe(16), warn
@@ -658,7 +664,16 @@ class Server(ThreadingHTTPServer):
         self.known(request)
         super().shutdown_request(request)
 
-    # --- the key
+    # --- the keys
+
+    def _new_keys(self) -> None:
+        self.key = secrets.token_urlsafe(16)
+        """In the address. Only the terminal shows it."""
+        self.cookie_key = secrets.token_urlsafe(16)
+        """In the cookie. Every program on 127.0.0.1 that the browser visits gets to see it, so it
+        must never be good for anything else, above all not for getting another key."""
+        self.press_key = secrets.token_urlsafe(16)
+        """For the buttons. Only pages of this very address can read it."""
 
     def opens(self, key: str) -> tuple[str, str] | None:
         """The keys for the cookie and for the buttons, or None. They are those that were right at
@@ -666,16 +681,16 @@ class Server(ThreadingHTTPServer):
         not for them."""
         with self._one_at_a_time:
             if not same(key, self._once):
-                return (self.key, self.press_key) if same(key, self.key) else None
+                return (self.cookie_key, self.press_key) if same(key, self.key) else None
             now = time.monotonic()
             if self._used is None and now - self._made < ONCE_S:
                 self._used = now
-                return self.key, self.press_key
+                return self.cookie_key, self.press_key
             if self._used is not None and now - self._used < ONCE_S:
                 # The browser of this person and somebody else: one of them was faster. Nobody knows
                 # which one, so the page is closed for both.
                 self._used = float("-inf")
-                self.key, self.press_key = secrets.token_urlsafe(16), secrets.token_urlsafe(16)
+                self._new_keys()
                 self._warn(
                     "SOMEBODY ELSE ON THIS COMPUTER TRIED TO OPEN THIS PAGE. Nobody can use it any "
                     f"more. Open this new address, and tell nobody:\n\n  {self.address}\n"

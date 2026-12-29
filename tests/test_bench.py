@@ -18,6 +18,8 @@ from vla_fr5.bench.history import History
 from vla_fr5.bench.paths import back_and_forth, travel_s
 from vla_fr5.bench.talk import Stopped
 from vla_fr5.config import ConfigError, load_config
+from vla_fr5.controller import State
+from vla_fr5.loop import SNAPSHOT
 from vla_fr5.practice import Panel, with_screen_pedal
 from vla_fr5.replay import ReplayError
 from vla_fr5.session import TeleopSession
@@ -342,7 +344,8 @@ def test_a_turned_base_hides_no_wrong_direction_of_joint_1(tmp_path, offset, tur
     def bring_ur3(p):
         time.sleep(0.05)
         goal = p.seen["guide"]["goal"].copy()
-        goal[0] = {1: 40.0, 2: 100.0, 3: 70.0}.get(p.seen["guide"]["pose"], goal[0])
+        goal[0] = {1: 40.0, 2: 100.0, 3: 70.0}.get(p.seen["guide"]["pose"], -turns * goal[0])
+        goal[0] *= -turns  # the FR5 stands between 0 and 100 degrees both times
         p.turn("ur3", goal, 0.1)
         p._keys.append((time.monotonic() + 0.05, "next"))
 
@@ -365,7 +368,7 @@ def test_a_turned_base_hides_no_wrong_direction_of_joint_1(tmp_path, offset, tur
              ("by eye", fr5(True)), ("look the same", same), ("right", "save"),
              ("Look at these joints", "sure")]  # fmt: skip
     person = Person(panel, rules)
-    panel.set_arm("ur3", READY + [40, 0, 0, 0, 0, 0])
+    panel.set_arm("ur3", READY + [-40 * turns, 0, 0, 0, 0, 0])
     verdict = calibration.calibration(b, person)
     assert any("Pose 4 of 4: now the FR5, by eye" in t for t in person.titles)
     if turns == 1:
@@ -415,6 +418,51 @@ def test_the_arrow_never_leads_the_fr5_past_its_limit(tmp_path, turned, ur3):
         guide.done.append((now, now + [turned, 0, 0, 0, 0, 0]))
         now = guide._goal(now)
         assert guide.limits.low[0] <= now[0] + turned <= guide.limits.high[0]
+
+
+@pytest.mark.parametrize("turns", [1, -1])
+def test_both_arms_can_reach_every_calibration_pose(tmp_path, turns):
+    """Joint 1 of the FR5 turns the other way, and its base looks elsewhere. The fourth pose then
+    asked for 185 degrees, and its limit is 175."""
+    b, panel = bench(tmp_path, exact=True)
+    guide = calibration._Guide(b, Person(panel, []), None)
+    low, high = guide.limits.low, guide.limits.high
+    tried = 0
+    for offset, start in itertools.product(range(-180, 180, 5), range(-140, 141, 20)):
+        guide.done.clear()
+        now = READY + [start, 0, 0, 0, 0, 0]
+        for number in range(4):
+            now = guide._goal(now)
+            fr5 = now.copy()
+            fr5[0] = turns * now[0] + offset
+            if number == 0:  # the FR5 counts only between -180 and 180
+                around = 360 * np.round(fr5[0] / 360)
+            fr5[0] -= around
+            if number == 0 and (note := guide._no_room((now, fr5))):
+                assert "FR5 J1: so close to its limit" in note
+                break  # the person chooses another first pose
+            where = f"offset {offset}, start {start}, pose {number + 1}"
+            assert ((low <= now) & (now <= high) & (low <= fr5) & (fr5 <= high)).all(), where
+            if number:
+                assert not guide._useless(now), where
+            guide.done.append((now, fr5))
+        tried += len(guide.done) == 4
+    assert tried > 700
+
+
+@pytest.mark.parametrize("way", [1, -1])
+def test_near_a_limit_the_direction_that_was_seen_counts(tmp_path, way):
+    """There is no place that the FR5 could reach both ways."""
+    b, panel = bench(tmp_path, exact=True)
+    guide = calibration._Guide(b, Person(panel, []), None)
+    first, turn = READY.copy(), np.array(calibration.STEPS_DEG[0])
+    fr5, by = first + [150, 0, 0, 0, 0, 0], np.array([-30.0, *turn[1:]])
+    moved = by * [way, 1, 1, 1, 1, 1]
+    if way < 0:  # joint 1 of the FR5 turns the other way
+        by[0], moved[0] = 30, -30
+    guide.done = [(first, fr5), (first + by, fr5 + moved)]
+    goal = guide._goal(first + by)
+    assert -170 <= 150 + way * (goal[0] - first[0]) <= 170
 
 
 def test_the_first_pose_takes_the_short_way(tmp_path):
@@ -814,7 +862,7 @@ def test_every_way_to_stop(tmp_path):
         title, end = p.titles[-1], time.monotonic() + 15
         while time.monotonic() < end and (p.titles[-1] == title or "while joint 6" in p.titles[-1]):
             q = p.panel.arm("ur3")
-            q[5] += 5 / 60
+            q[5] += 12 / 60
             p.panel.set_arm("ur3", q)
             time.sleep(1 / 60)
 
@@ -829,7 +877,8 @@ def test_every_way_to_stop(tmp_path):
     person = Person(panel, rules, 100)
     verdict = motion.every_stop(b, person)
     assert verdict.status == "ok", (person.results, person.said)
-    assert [r["name"] for r in person.results] == list(tests.BY_NAME["every_stop"].must)
+    must = [*tests.BY_NAME["every_stop"].must, "Counts for"]
+    assert [r["name"] for r in person.results] == must
     assert verdict.data["tested"] == {6: 10.0}
     for name, seen in (
         ("Pedal", "released"),
@@ -839,13 +888,45 @@ def test_every_way_to_stop(tmp_path):
         assert seen in person.text(name)
 
 
+def test_a_stop_counts_only_for_the_speed_that_was_really_stopped(monkeypatch, tmp_path):
+    """The limit was 10, but the hand was slow in one of the five ways."""
+    b, panel = bench(tmp_path, speed=10)
+    given = iter([10.0, 9.0, 4.25, 8.5, 9.5])
+
+    def once(b, talk, config, name, do, text, wanted, speeds):
+        talk.result(name, "ok", "")
+        speeds.append(next(given))
+        return "done"
+
+    monkeypatch.setattr(motion, "_stop_once", once)
+    monkeypatch.setattr(motion, "_wait_until_both_run", lambda *_: None)
+    verdict = motion.every_stop(b, Person(panel, [("in five ways", "go")]))
+    assert verdict.data["tested"] == {6: pytest.approx(4.25 / motion.REACHED)}
+    assert verdict.status == "warn"  # it was passed, but not for the speed that was asked for
+
+
+def test_the_speed_of_joint_6_is_measured_at_the_fr5():
+    def rows(speed, state=State.FOLLOWING):
+        found = np.zeros(40, SNAPSHOT)
+        found["follower_t"] = np.arange(40) * 0.008
+        found["follower_deg"][:, 5] = speed * found["follower_t"]
+        found["state"] = state
+        return list(found)
+
+    assert motion._turning_speed(rows(-7.0)) == pytest.approx(7)
+    assert motion._turning_speed([*rows(7.0)[:20], *rows(0.0, State.STOPPING)[20:]]) == (
+        pytest.approx(7)
+    )
+    assert motion._turning_speed(rows(7.0, State.FAULT)) == 0 == motion._turning_speed([])
+
+
 def test_a_way_to_stop_that_does_not_stop_ends_the_test(tmp_path):
     b, panel = bench(tmp_path, speed=10)
 
     def turning(p):
         hold(p)
         for i in range(400):
-            p.panel.set_arm("ur3", READY + [0, 0, 0, 0, 0, i / 12])
+            p.panel.set_arm("ur3", READY + [0, 0, 0, 0, 0, i / 5])
             time.sleep(1 / 60)
 
     rules = [("in five ways", "go"), ("^Next", "go"), ("Hold the pedal and turn", turning),
@@ -885,6 +966,7 @@ def test_the_first_movement_asks_to_measure_the_tool(tmp_path):
     assert motion.one_joint(b, Person(panel, rules)).status == "ok"
     # Its flange is 477 mm above the base in this pose, and the tool points straight down.
     assert any("tip of the tool is about 327 mm above the base" in t for t in ticks), ticks
+    assert any("lets it go 307 mm lower than that" in t for t in ticks), ticks
 
 
 def test_a_movement_beyond_the_limits_is_refused_before_anything_moves(tmp_path):
@@ -963,7 +1045,7 @@ def test_what_else_stops_the_fr5_is_no_emergency_stop(tmp_path, wrong):
         title, end = p.titles[-1], time.monotonic() + 15
         while time.monotonic() < end and (p.titles[-1] == title or "while joint 6" in p.titles[-1]):
             q = p.panel.arm("ur3")
-            q[5] += 5 / 60
+            q[5] += 12 / 60
             p.panel.set_arm("ur3", q)
             time.sleep(1 / 60)
 
@@ -978,10 +1060,10 @@ def test_what_else_stops_the_fr5_is_no_emergency_stop(tmp_path, wrong):
     person = Person(panel, rules)
     way = next(w for w in motion.WAYS if w[0] == "Emergency stop")
     config = replace(b.config, motion=replace(b.config.motion, joints=(6,)))
-    assert motion._stop_once(b, person, config, *way[:4]) == ""
+    assert motion._stop_once(b, person, config, *way[:4], []) == ""
     assert "Did you really" in person.texts[-1] and not person.results
     panel["fr5_cable"], panel["fr5_stop"] = 1, 0
-    assert motion._stop_once(b, person, config, *way[:4]) == "done"
+    assert motion._stop_once(b, person, config, *way[:4], []) == "done"
     assert "Did you really" not in person.texts[-1] and person.status("Emergency stop") == "ok"
 
 
@@ -1001,7 +1083,7 @@ def test_the_picture_is_live_while_the_arms_are_lined_up(tmp_path):
 
     seen = []
     with contextlib.suppress(Stopped):
-        motion._stop_once(b, Person(panel, [("^Next", look)]), b.config, *motion.WAYS[0][:4])
+        motion._stop_once(b, Person(panel, [("^Next", look)]), b.config, *motion.WAYS[0][:4], [])
     assert seen[:2] == [pytest.approx(READY[0] + 1, abs=0.1), pytest.approx(READY[0] + 5, abs=0.1)]
     assert seen[2]["stale"] and "no new data" in seen[2]["problem"]
 

@@ -36,7 +36,8 @@ class Browser:
         self.page, self.server = page, web.Server(page, 0)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.port = self.server.server_address[1]
-        self.cookie, self.key = f"vla_fr5_{self.port}={self.server.key}", self.server.press_key
+        self.cookie = f"vla_fr5_{self.port}={self.server.cookie_key}"
+        self.key = self.server.press_key
         self.events, self.tab = None, "first"
 
     def another_tab(self):
@@ -187,11 +188,28 @@ def test_a_button_needs_a_key_that_no_other_port_can_read(browser):
     opened = browser.get(f"/?key={browser.server.key}", Cookie="")
     assert opened.headers["Location"] == f"/#key={browser.server.press_key}"
     assert browser.server.press_key not in opened.headers["Set-Cookie"]
-    for wrong in ("", "wrong", browser.server.key):
+    for wrong in ("", "wrong", browser.server.key, browser.server.cookie_key):
         assert browser.post("/api/start", {"test": "computer"}, **{"X-Key": wrong})[0] == 403
         assert browser.post("/api/alive", **{"X-Key": wrong})[0] == 403
         assert browser.post("/api/stop", **{"X-Key": wrong})[0] == 200  # always
     assert browser.page.job is None
+
+
+def test_whoever_sees_the_cookie_gets_no_other_key(browser):
+    """The browser shows the cookie to other programs. One of them traded it for the button key."""
+    server, name = browser.server, f"vla_fr5_{browser.port}"
+    opened = browser.get(f"/?key={server.key}", Cookie="")
+    cookie = opened.headers["Set-Cookie"].split(";")[0].removeprefix(f"{name}=")
+    assert browser.get("/api/state", Cookie=f"{name}={cookie}").status == 200
+    for shown in ("", f"{name}={cookie}"):
+        answer = browser.get(f"/?key={cookie}", Cookie=shown)
+        assert "Location" not in answer.headers and "Set-Cookie" not in answer.headers
+        assert (
+            server.press_key.encode() not in answer.data and server.key.encode() not in answer.data
+        )
+    assert browser.post("/api/alive", **{"X-Key": cookie})[0] == 403
+    for other in (server.key, server.press_key, server._once):  # nor the other way round
+        assert browser.get("/api/state", Cookie=f"{name}={other}").status == 403
 
 
 def test_strangers_cannot_fill_the_page_up(browser, monkeypatch):
@@ -234,11 +252,12 @@ def test_the_key_that_starts_the_browser_works_once_and_a_thief_is_noticed(brows
     """Other users can see how the browser was started, and could be faster than it."""
     server, warned = browser.server, []
     server._warn = warned.append
-    once, before = server._once, server.key
+    once, before = server._once, (server.key, server.cookie_key, server.press_key)
     assert browser.get(f"/?key={once}", Cookie="").status == 303
     assert browser.get("/").status == 200 and not warned
     assert browser.get(f"/?key={once}", Cookie="").status == 403
-    assert server.key != before and server.key in warned[0]
+    assert not {*before} & {server.key, server.cookie_key, server.press_key}
+    assert server.key in warned[0]
     assert browser.get("/").status == 403  # whoever was first is outside again
     assert browser.get(f"/?key={server.key}", Cookie="").status == 303
     assert browser.get(f"/?key={once}", Cookie="").status == 403 and len(warned) == 1
@@ -247,7 +266,7 @@ def test_the_key_that_starts_the_browser_works_once_and_a_thief_is_noticed(brows
 def test_a_thief_at_the_same_moment_does_not_get_the_new_key(browser, monkeypatch):
     """The key changes between the decision about a request and the answer to it."""
     server, port = browser.server, browser.port
-    once, before = server._once, server.key
+    once, before = server._once, server.cookie_key
     opens, send = server.opens, web.Handler.send_response
 
     def opens_and_then_it_changes(key):
@@ -257,15 +276,15 @@ def test_a_thief_at_the_same_moment_does_not_get_the_new_key(browser, monkeypatc
 
     monkeypatch.setattr(server, "opens", opens_and_then_it_changes)
     thief = browser.get(f"/?key={once}", Cookie="").headers["Set-Cookie"]
-    assert server.key != before and server.key not in thief
+    assert server.cookie_key != before and server.cookie_key not in thief
     monkeypatch.undo()
     browser.key = server.press_key
 
     # The same with the stream of events: it was let in with a key that is no longer right.
-    browser.cookie = f"vla_fr5_{port}={server.key}"
+    browser.cookie = f"vla_fr5_{port}={server.cookie_key}"
 
     def changed_meanwhile(self, code, *more):
-        server.key = "another"
+        server.cookie_key = "another"
         send(self, code, *more)
 
     monkeypatch.setattr(web.Handler, "send_response", changed_meanwhile)
@@ -292,7 +311,7 @@ def test_a_request_that_is_held_back_cannot_act_later(browser, monkeypatch, then
         thief.sendall(begin.encode())
         time.sleep(0.2)
         if then == "the key changes":
-            browser.server.key = "another"
+            browser.server.cookie_key = "another"
             thief.sendall(b"{}")
             assert b" 403 " in thief.recv(99)
         else:
@@ -386,7 +405,7 @@ def test_a_test_with_its_whole_checklist(browser):
     count, page = len(question["checks"]), browser.page
     assert count >= 4 and browser.post("/api/start", {"test": "computer"})[0] == 400
 
-    press = {"id": question["id"], "key": "go"}
+    press = {"run": page.job.id, "id": question["id"], "key": "go"}
     browser.post("/api/press", press | {"checked": count - 1})  # one point is not ticked
     browser.post("/api/press", press | {"checked": count, "id": question["id"] - 1})  # too late
     time.sleep(1)
@@ -402,7 +421,7 @@ def test_a_test_with_its_whole_checklist(browser):
     until(lambda: page.panel["pedal"] == 0, 5)
     until(lambda: not page.job.running, 10)
     assert page.job.verdict["status"] == "skip"
-    until(lambda: page.history.lines())
+    until(lambda: len(page.history.finished()) and not page.history.current)
     assert "one_joint" not in page.history.last(page.config())  # counts as nothing
 
 
@@ -410,7 +429,8 @@ def test_the_stop_button(browser):
     browser.open()
     browser.post("/api/start", {"test": "repeatability"})
     question = browser.question("The FR5 will go")
-    browser.post("/api/press", {"id": question["id"], "key": "go", "checked": 9})
+    press = {"run": browser.page.job.id, "id": question["id"], "key": "go", "checked": 9}
+    browser.post("/api/press", press)
     until(lambda: browser.page.job.live.get("state") == "IDLE")
     browser.post("/api/panel", {"pedal": 1})
     until(lambda: browser.page.job.live.get("state") == "FOLLOWING")
@@ -454,8 +474,9 @@ def test_the_speed_that_a_model_was_tested_for_is_written_down(browser, slower):
 def go(browser, title, **press):
     """Tick everything and go on."""
     question = browser.question(title)
-    checked = len(question["checks"])
-    browser.post("/api/press", {"id": question["id"], "key": "go", "checked": checked} | press)
+    answer = {"run": browser.page.job.id, "id": question["id"], "key": "go"}
+    answer["checked"] = len(question["checks"])
+    return browser.post("/api/press", answer | press)
 
 
 @pytest.mark.parametrize("how", ["closed", "frozen"])
@@ -475,6 +496,35 @@ def test_a_loose_ur3_does_not_stay_loose_without_the_page(browser, how):
         assert page.viewers == 1
     until(lambda: not page.job.running, 10)
     assert page.job.verdict["summary"] == "Stopped before the end."
+
+
+def test_a_late_answer_to_the_test_before_starts_nothing(browser):
+    """The last point of a checklist was ticked, but the connection was slow. Meanwhile somebody
+    has ended that test in another tab, and begun one that makes the UR3 loose. Both count their
+    questions from 1."""
+    page, second = browser.page, browser.open().another_tab().open()
+    try:
+        browser.post("/api/start", {"test": "one_joint", "params": {"angle": 6}})
+        old = browser.question("Joint 6 of the FR5 will turn")
+        late = {"run": page.job.id, "id": old["id"], "key": "go", "checked": len(old["checks"])}
+        second.post("/api/stop")
+        until(lambda: not page.job.running)
+        assert second.post("/api/start", {"test": "rehearsal"})[0] == 200
+        new = second.question("Hold the UR3")
+        assert new["id"] == old["id"] and len(new["checks"]) <= len(old["checks"])
+        for wrong in ({}, {"run": ""}, {"run": page.job.id, "id": 0}):
+            status, said = browser.post("/api/press", late | wrong)
+            assert status == 400 and "not open any more" in said["error"]
+        assert browser.post("/api/press", {**late, "run": None})[0] == 400
+        time.sleep(1.5)
+        assert page.job.question == new["id"] and not page.job.live.get("state")
+        assert page._owner == second.tab  # the old tab does not keep the new test going either
+        assert go(second, "Hold the UR3")[0] == 200
+        until(lambda: page.job.live.get("state") == "IDLE")
+        assert browser.post("/api/stop")[0] == 200  # Stop works from everywhere
+        until(lambda: not page.job.running)
+    finally:
+        second.close()
 
 
 def test_another_open_tab_does_not_keep_the_fr5_moving(browser):
@@ -499,7 +549,7 @@ def test_another_open_tab_does_not_keep_the_fr5_moving(browser):
 def test_the_page_knows_that_a_repetition_is_dry(browser, dry):
     """Only then it may offer its own pedal, and without it a dry run cannot be steered."""
     browser.page.job = SimpleNamespace(
-        name="replay", params={"dry": dry}, events=[], live={}, live_number=0, pictures={},
+        id="1", name="replay", params={"dry": dry}, events=[], live={}, live_number=0, pictures={},
         running=False, verdict=None, close=lambda: None,
     )  # fmt: skip
     browser.open()
@@ -694,6 +744,32 @@ def test_stop_does_not_hide_a_failure():
     assert failed.status == "fail" and "Other joints" in failed.summary
 
 
+@pytest.mark.parametrize(
+    ("name", "began", "again"),
+    [
+        ("follow", {"moved": True}, True), ("follow", {}, False), ("rehearsal", {}, False),
+        ("rehearsal", {"steered": True}, True), ("stops", {}, True), ("computer", {}, False),
+        ("record", {"moved": True}, False),
+    ],
+)  # fmt: skip
+def test_stop_tells_whether_the_test_has_to_be_done_again(monkeypatch, name, began, again):
+    from vla_fr5.bench.talk import Stopped
+    from vla_fr5.web import jobs
+
+    class Nobody(jobs.Talk):
+        now = pressed = live = pictures = say = _add = lambda *a, **k: None
+        stopped = lambda self: True  # noqa: E731
+
+    def test(name, bench, talk):
+        vars(bench).update(began)
+        raise Stopped
+
+    monkeypatch.setattr(jobs.tests, "run", test)
+    verdict = jobs.attempt(name, Bench(load_config()), Nobody())
+    assert verdict.status == "skip" and bool(verdict.data["again"]) is again
+    assert ("once more" in verdict.summary) is again
+
+
 def test_a_fault_in_the_program_is_shown_on_the_page(browser, monkeypatch):
     monkeypatch.setattr(browser.page, "start", lambda *_: 1 / 0)
     status, said = browser.post("/api/start", {"test": "computer"})
@@ -852,7 +928,7 @@ def test_a_picture_that_is_none_does_not_silence_the_test():
     """A driver of somebody's own gave it. The page has to hear of it, and the test ends."""
     pipe = Pipe()
     pipe.talk.pictures({"wrist": Frame(np.zeros((4, 4, 3)), 0.0, 1)})
-    until(pipe.talk.stopped, 5)
+    until(pipe.talk.stopped)  # right after an installation, loading OpenCV alone takes 6 s
     pipe.talk.finish(Verdict("skip", "Stopped"))
     said = pipe.received()
     assert any(m["type"] == "result" and m["status"] == "fail" for m in said)

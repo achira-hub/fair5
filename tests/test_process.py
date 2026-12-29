@@ -1,5 +1,6 @@
 """Real processes and real time, still with no hardware."""
 
+import contextlib
 import multiprocessing as mp
 import os
 import re
@@ -10,6 +11,7 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -239,7 +241,7 @@ gate.tested_robots = lambda: {"UR3": VERSION, "FR5": VERSION}
 sys.exit(cli.main(sys.argv[1:]))"""
 
 
-def start_program(file: Path, stderr=None) -> subprocess.Popen:
+def start_program(file: Path, stderr=None, stdout=subprocess.DEVNULL) -> subprocess.Popen:
     path = f"{Path(__file__).parent}:{os.environ.get('PYTHONPATH', '')}"
     return subprocess.Popen(
         [
@@ -252,7 +254,7 @@ def start_program(file: Path, stderr=None) -> subprocess.Popen:
             str(file),
         ],
         env={**os.environ, "PYTHONPATH": path},
-        stdout=subprocess.DEVNULL,
+        stdout=stdout,
         stderr=stderr,
         start_new_session=True,
     )
@@ -314,6 +316,47 @@ def test_a_paused_terminal_does_not_hold_up_the_stop(spy):
         program.wait(timeout=5)
         os.close(out)
         os.close(into)
+
+
+@pytest.mark.parametrize("how", ["SIGTERM", "SIGINT", "SIGTSTP", "nothing"])
+def test_a_terminal_that_hangs_keeps_no_fr5_moving(spy, tmp_path, how):
+    """The program waits at the line that writes its status, and never gets to the one that looks
+    whether it should end. A signal still reaches the FR5 at once. Without one, it stops because
+    nobody looks at it any more."""
+    file, events = spy()
+    os.mkfifo(tmp_path / "terminal")
+    reader = os.open(tmp_path / "terminal", os.O_RDONLY | os.O_NONBLOCK)
+    its = os.open(tmp_path / "terminal", os.O_WRONLY)
+    ours = os.open(tmp_path / "terminal", os.O_WRONLY | os.O_NONBLOCK)
+    program = start_program(file, stdout=its)
+    try:
+        assert wait_for(lambda: "servo_send" in events(), 15)
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                os.write(ours, b"x")
+        time.sleep(0.15)  # it writes ten times a second
+        assert "servo_end" not in events()
+        if how != "nothing":
+            program.send_signal(getattr(signal, how))
+        assert wait_for(lambda: "servo_end" in events(), 0.7 if how != "nothing" else 2.5)
+        order(events(), "servo_send", "servo_end")
+        assert "stop" not in events()  # it slowed down first
+        assert program.poll() is None  # it still hangs. So this was not its own clean-up
+        if how != "nothing":
+            assert wait_for(lambda: "freedrive_end" in events(), 2)
+    finally:
+        os.killpg(program.pid, signal.SIGKILL)
+        program.wait(timeout=5)
+        for end in (reader, its, ours):
+            os.close(end)
+
+
+def test_a_thread_that_looks_does_not_count(config):
+    """The thread of the gripper goes on when the rest of the program hangs."""
+    with ControlProcess(with_mocks(config), enable_motion=False) as control:
+        assert wait_for(lambda: control.snapshot()["state"] == State.FOLLOWING)
+        assert wait_for(lambda: control.peek()["state"] == State.IDLE, 3)
+        assert control.peek()["reason"] == Reason.NOT_WATCHED
 
 
 def test_a_control_process_that_hangs_is_reported(spy, monkeypatch):
@@ -411,12 +454,39 @@ def test_an_old_answer_of_the_pedal_never_counts():
         assert not hold.held(time.monotonic())
 
 
+def test_an_answer_that_is_older_than_the_last_one_presses_nothing():
+    """A driver with a buffer gives "pressed" from before the release, but after it."""
+    button, base = MockButton(), time.monotonic() - 0.05
+    hold = HoldInput(button, max_age_s=0.1)
+
+    def reads(at: float, down: bool) -> bool:
+        button.clock, button.down = lambda: base + at, down
+        hold._read()
+        hold.held(base + at)  # a release is told once, so the next look says what is left of it
+        return hold.held(base + at)
+
+    assert not reads(0.00, False) and reads(0.01, True)
+    assert not reads(0.03, False) and not reads(0.02, True)
+    assert reads(0.04, True)
+
+
+def test_the_thread_of_the_gripper_does_not_pretend_that_somebody_looks(monkeypatch):
+    """It would go on while the rest of the program hangs, and the FR5 would never stop."""
+    looked = []
+    control = SimpleNamespace(peek=lambda: looked.append("peek"), snapshot=lambda: 1 / 0)
+    session = object.__new__(TeleopSession)
+    session.control, session._gripper_input = control, object()
+    session._replay_gripper()
+    assert looked == ["peek"]
+
+
 def test_a_pedal_that_is_seen_released_at_this_very_moment_does_not_count_as_held():
     """Its last sign of life is too old. Between two lines of `held`, the thread sees a release."""
     button = MockButton()
     hold = HoldInput(button, max_age_s=0.1)
     for button.down in (False, True):
         hold._read()
+        hold.held(time.monotonic())
     assert hold.held(time.monotonic())
 
     class Interrupted(HoldInput):

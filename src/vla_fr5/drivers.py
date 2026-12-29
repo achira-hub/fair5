@@ -23,10 +23,24 @@ _BUILT_IN: dict[type[Device], dict[str, str]] = {
 _NEEDS_IP = {"ur3_rtde", "fr5_fairino"}
 
 
+def _path(kind: type[Device], driver: str) -> str:
+    """Every built-in driver has two names: a short one, and this one."""
+    return _BUILT_IN[kind].get(driver, driver)
+
+
 def _make[T: Device](kind: type[T], setting: str, driver: str, **options: Any) -> T:
-    if driver in _NEEDS_IP and options.get("ip") is None:
+    needs_ip = _path(kind, driver) in {_BUILT_IN[kind].get(name) for name in _NEEDS_IP}
+    if needs_ip and options.get("ip") is None:
         raise ConfigError(f"{setting.split('.')[0]}.ip is not set. Add it, or use --set.")
-    path = _BUILT_IN[kind].get(driver, driver)
+    cls = _load(kind, setting, driver)
+    try:
+        return cls(**options)
+    except TypeError as e:
+        raise ConfigError(f"{setting}: wrong options for '{_path(kind, driver)}': {e}") from e
+
+
+def _load[T: Device](kind: type[T], setting: str, driver: str) -> type[T]:
+    path = _path(kind, driver)
     module, sep, name = path.partition(":")
     if not sep:
         known = ", ".join(sorted(_BUILT_IN[kind]))
@@ -39,10 +53,7 @@ def _make[T: Device](kind: type[T], setting: str, driver: str, **options: Any) -
         raise ConfigError(f"{setting}: cannot load '{path}': {e}") from e
     if not (isinstance(cls, type) and issubclass(cls, kind)):
         raise ConfigError(f"{setting}: '{path}' is not a {kind.__name__}")
-    try:
-        return cls(**options)
-    except TypeError as e:
-        raise ConfigError(f"{setting}: wrong options for '{path}': {e}") from e
+    return cls
 
 
 def make_leader(config: Config) -> Leader:
@@ -139,7 +150,11 @@ def weight_problem(own: float | None, ours: float | None) -> str:
 
 
 def is_real_fr5(driver: str) -> bool:
-    return _BUILT_IN[Follower].get(driver, driver) == _BUILT_IN[Follower]["fr5_fairino"]
+    return _path(Follower, driver) == _path(Follower, "fr5_fairino")
+
+
+def is_lerobot(driver: str) -> bool:
+    return _path(Model, driver) == _path(Model, "lerobot")
 
 
 def is_mock(driver: str) -> bool:
@@ -182,7 +197,12 @@ def check_motion_setup(config: Config) -> None:
 def check_model_address(config: Config) -> None:
     """LeRobot's connection does not check who answers. At an address that others can use too, each
     of them could move a real FR5. Only the file in your own folder is safe from that."""
-    if config.model.driver == "lerobot" and config.model.address != "private":
+    if is_mock(config.model.driver) or config.model.address == "private":
+        return
+    from .remote_model import LeRobotModel  # it uses the settings, and those are checked here
+
+    # The class counts and not its name in the settings. One of your own may be built on it.
+    if issubclass(_load(Model, "model.driver", config.model.driver), LeRobotModel):
         raise ConfigError(
             f"model.address is {config.model.address}. With a real FR5 it must be `private`, "
             "because nobody can check who answers at any other address, and that decides where the "

@@ -16,6 +16,8 @@ from .checks import ACTION, GRIPPER, MIN_RANGE_RAD, STATE, Report, check_dataset
 
 NOTE = Path("meta") / "vla_fr5_training.json"
 LEFT_OUT = Path("meta") / "vla_fr5_left_out.json"
+MARKER = "made_by_vla_prepare"
+"""In the folder of an unfinished copy. Without it, the folder belongs to somebody else."""
 GROOT_HORIZON = 40  # GR00T N1.7 always predicts 40 steps and uses the first `chunk_size`
 
 
@@ -33,8 +35,8 @@ def prepare(settings: dict[str, Any], source: Path, out: Path, exclude: list[int
     if report.errors:
         return report
 
-    work = out.with_name(f".{out.name}.unfinished")
-    shutil.rmtree(work, ignore_errors=True)
+    unfinished = _new_folder(out.with_name(f".{out.name}.unfinished"))
+    work = unfinished / "dataset"
     if exclude:
         delete_episodes(open_dataset(source), exclude, output_dir=work, repo_id="local/fr5")
     else:
@@ -62,7 +64,23 @@ def prepare(settings: dict[str, Any], source: Path, out: Path, exclude: list[int
     }
     (work / NOTE).write_text(json.dumps(note, indent=2) + "\n")
     work.rename(out)
+    shutil.rmtree(unfinished)  # only the marker is left in it
     return report
+
+
+def _new_folder(path: Path) -> Path:
+    """An empty one. What an interrupted `prepare` has left there is removed, and nothing else."""
+    if path.is_symlink() or path.exists():
+        ours = path.is_dir() and not path.is_symlink()
+        if not ours or not ((path / MARKER).is_file() or not any(path.iterdir())):
+            raise FileExistsError(
+                f"{path} is in the way, and nothing in it says that `./vla prepare` has made it. "
+                "Look at what it is, and move or delete it. Nothing was changed"
+            )
+        shutil.rmtree(path)
+    path.mkdir(parents=True)
+    (path / MARKER).touch()
+    return path
 
 
 def forgotten(source: Path, exclude: list[int]) -> str:
@@ -82,11 +100,19 @@ def forgotten_in(copy: Path) -> str:
 def left_out(recording: Path) -> list[int]:
     """The episodes that a person left out on the page of the recorder. It notes them inside the
     recording, so that they come along with every copy."""
-    try:
-        noted = json.loads((recording / LEFT_OUT).read_text(encoding="utf-8"))
-        return [int(x) for x in noted["episodes"]]
-    except (OSError, ValueError, KeyError, TypeError):
+    if not (file := recording / LEFT_OUT).exists():
         return []
+    try:
+        numbers = json.loads(file.read_text(encoding="utf-8"))["episodes"]
+        if not isinstance(numbers, list):  # a text would give one number for each letter
+            raise TypeError("it has no list of episodes")
+        return [int(x) for x in numbers]
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise ValueError(
+            f"{file} cannot be read ({e}). It says which episodes somebody left out on the page. "
+            "Nobody knows now which ones are bad. Copy the recording again. If the file is damaged "
+            "there too, delete it, and tick these episodes again on the page"
+        ) from e
 
 
 def prepare_once(

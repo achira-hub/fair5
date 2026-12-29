@@ -95,10 +95,19 @@ def _in_time(call: Callable[[], object], limit_s: float) -> bool:
     return not thread.is_alive()
 
 
-def _payload_kg(ip: str) -> float:
+UNKNOWN_FIELD = "not found by the controller"
+"""In the message of `ur_rtde` about a value that this PolyScope version does not have."""
+
+
+def _payload_kg(ip: str) -> float | None:
     from rtde_receive import RTDEReceiveInterface
 
-    rx = _connect(ip, lambda: RTDEReceiveInterface(ip, STATUS_HZ, ["timestamp", "payload"]))
+    try:
+        rx = _connect(ip, lambda: RTDEReceiveInterface(ip, STATUS_HZ, ["timestamp", "payload"]))
+    except DriverError as e:
+        if UNKNOWN_FIELD in str(e):
+            return None
+        raise
     try:
         return rx.getPayload()
     finally:
@@ -134,9 +143,12 @@ class Ur3Leader(Leader):
         return text
 
     def payload_kg(self) -> float | None:
-        with contextlib.suppress(Exception):  # older PolyScope versions do not know this one
+        """None only if this PolyScope version has no such value. If the question itself fails,
+        nobody knows the weight, and that must not look like an old version."""
+        try:
             return _payload_kg(self._ip)
-        return None
+        except Exception as e:
+            raise DriverError(f"the UR3 could not be asked which weight it expects: {e}") from e
 
     def version(self) -> str:
         from dashboard_client import DashboardClient
@@ -263,11 +275,26 @@ class Ur3Freedrive(Freedrive):
                 # Ending the program also ends freedrive, should the call above have failed.
                 rc.stopScript()
 
-        _in_time(end, END_S)
+        try:
+            _in_time(end, END_S)
+        except Exception as e:  # what counts is only what the UR3 says about itself afterwards
+            log.warning("the call that ends the hand-guiding of the UR3 failed: %s", e)
         until = time.monotonic() + CONFIRM_S
-        while not self._sends() or self._loose():  # only what it says itself now is a proof
+        while not self._stiff():
             if time.monotonic() > until:
                 raise self._perhaps_loose("did not confirm that hand-guiding has ended")
+
+    def _stiff(self) -> bool:
+        """The UR3 itself says so, in a packet that has arrived just now. Everything else, a lost
+        line above all, leaves it open."""
+        if not self._sends():
+            return False
+        try:
+            loose = self._rx.getRobotStatus() & HAND_GUIDING_BIT
+            return not loose and bool(self._rx.isConnected())
+        except Exception:
+            log.debug("the UR3 does not answer", exc_info=True)
+            return False
 
     def _perhaps_loose(self, why: str) -> DriverError:
         text = f"the UR3 {why}. KEEP HOLDING IT until you feel that it is stiff. {_UNLOCK}"
@@ -278,7 +305,8 @@ class Ur3Freedrive(Freedrive):
         try:
             before, end = self._rx.getTimestamp(), time.monotonic() + SILENT_S
             while self._rx.isConnected() and time.monotonic() < end:
-                if self._rx.getTimestamp() != before:
+                stamp = self._rx.getTimestamp()
+                if np.isfinite(stamp) and stamp > before:  # no number is unlike every other one
                     return True
                 time.sleep(0.005)
         except Exception:

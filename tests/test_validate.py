@@ -380,6 +380,20 @@ def test_ticks_belong_to_a_recording_and_not_to_its_name(tmp_path):
     assert left_out(recording("cube", "Friday")) == []
 
 
+@pytest.mark.parametrize("text", ["", "{", '{"episodes": "3"}', "[3]", '{"episodes": null}'])
+def test_ticks_that_cannot_be_read_are_not_forgotten(tmp_path, text):
+    """An empty list came back, and the next tick on the page then replaced the damaged file."""
+    from vla_fr5.episodes import LEFT_OUT, leave_out, left_out
+    from vla_fr5.store import StoreError
+
+    (file := tmp_path / "cube" / LEFT_OUT).parent.mkdir(parents=True)
+    leave_out(tmp_path / "cube", [3])
+    file.write_text(text)
+    with pytest.raises(StoreError, match="cannot be read"):
+        left_out(tmp_path / "cube")
+    assert file.read_text() == text
+
+
 def test_ticks_from_before_are_still_found(tmp_path):
     from vla_fr5.episodes import identity, leave_out, left_out
 

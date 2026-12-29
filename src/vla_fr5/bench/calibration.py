@@ -58,6 +58,9 @@ TURN_AGAIN_DEG = 20.0
 one place where a wrong direction does not show. Nobody can avoid a place that nobody knows. But
 there is only one. So joint 1 is checked in two places, at least so far apart. What a wrong
 direction does to them differs by twice as much, so it cannot be small in both."""
+ROOM_DEG = 25.0
+"""Pose 1 leaves so much room on both sides of every joint. Nobody knows then in which direction the
+FR5 turns, so it must be able to do both. Less than this is hard to compare by eye."""
 OTHER_POSE = "Is something in the way? Choose another pose, then press the button."
 
 Pose = tuple[Array, Array]
@@ -171,7 +174,7 @@ class _Guide:
                 continue
             self._bring("fr5", None, "")
             pose = self._compare()
-            note = self._useless(pose[0])
+            note = self._useless(pose[0]) or self._no_room(pose)
             # Never asked in the last pose: a joint of the FR5 that stands as before, although that
             # of the UR3 does not, shows a wrong sign. Sending the person away would hide it.
             if not note and not self.check:
@@ -188,7 +191,7 @@ class _Guide:
             room = abs(STEPS_DEG[0][0]) + 5
             goal[0] = np.clip(ur3[0], self.limits.low[0] + room, self.limits.high[0] - room)
             return goal
-        first, (last, fr5_last) = self.done[0][0], self.done[-1]
+        first, (last, _) = self.done[0][0], self.done[-1]
         goal, steps, others = first.copy(), STEPS_DEG[min(self.number, POSES) - 2], self.done
         if self.once_more:
             first, goal, steps, others = last, last.copy(), steps[:1], self.done[-1:]
@@ -197,24 +200,39 @@ class _Guide:
             ways = [step, -step]
             ways += [k * x for x in np.arange(ASKED_MOVE_DEG, 2 * ASKED_MOVE_DEG + 1, 5)
                      for k in (1, -1)]  # fmt: skip
+            ways += [ROOM_DEG, -ROOM_DEG]
             fits = [
                 at
                 for at in first[j] + np.array(ways)
                 if min(abs(at - pose[0][j]) for pose in others) >= ASKED_MOVE_DEG * 0.8
-                # Both arms have to get there.
-                and all(
-                    self.limits.low[j] <= q <= self.limits.high[j]
-                    for q in (at, fr5_last[j] + at - last[j])
-                )
+                and self._within(at, j)
             ]
-            if self.check and not (
-                self.exact and j == 0
-            ):  # the first one that shows a wrong direction clearly
-                clear = [at for at in fits if _from_blind(at) >= 2 * BLIND_DEG - 0.5]
-                fits = clear or fits
-            if fits:
-                goal[j] = fits[0]
+            # Both arms have to get there. Which way this joint of the FR5 turns was seen in pose 2.
+            # If somebody was wrong there, the FR5 has to come round on the other side, and that is
+            # just what the last pose is for. So a place that it can reach both ways comes first.
+            ends = {at: [self._within(q, j) for q in self._fr5_ends(at, j)] for at in fits}
+            fits = [at for at in fits if ends[at][0]]
+            blind = self.check and not (self.exact and j == 0)
+            if fits:  # above all, the pose has to show a wrong direction clearly
+                goal[j] = min(
+                    fits,
+                    key=lambda at: (
+                        blind and _from_blind(at) < 2 * BLIND_DEG - 0.5,
+                        not all(ends[at]),
+                    ),
+                )
         return goal
+
+    def _within(self, q: float, j: int) -> bool:
+        return bool(self.limits.low[j] <= q <= self.limits.high[j])
+
+    def _fr5_ends(self, ur3: float, j: int) -> tuple[float, float]:
+        """Where joint `j` of the FR5 stands when that of the UR3 is there: if it turns the way that
+        the poses until now have shown, and if it turns the other way."""
+        first, last = self.done[0], self.done[-1]
+        way = np.sign((last[0][j] - first[0][j]) * (last[1][j] - first[1][j])) or 1.0
+        by = way * (ur3 - first[0][j])
+        return first[1][j] + by, first[1][j] - by
 
     def _fr5_goal(self, ur3: Array) -> Array:
         """The same pose, in the angles of the FR5: as far from the pose before as the UR3 is."""
@@ -235,6 +253,20 @@ class _Guide:
             f"UR3 {', '.join(f'J{i + 1}' for i in blind)}: just here, a wrong direction would not "
             "show. Turn by about 10 degrees more or less. "
         )
+
+    def _no_room(self, pose: Pose) -> str:
+        """Pose 1 is too close to a limit, so one of the next poses could not be reached."""
+        if self.done:
+            return ""
+        for arm, q in zip(("UR3", "FR5"), pose, strict=True):
+            near = np.minimum(q - self.limits.low, self.limits.high - q) < ROOM_DEG
+            if near.any():
+                joints = ", ".join(f"J{i + 1}" for i in np.flatnonzero(near))
+                return (
+                    f"{arm} {joints}: so close to its limit that the next poses have no room. Turn "
+                    "this joint of both arms by about 60 degrees, away from the limit. "
+                )
+        return ""
 
     def _too_near(self, q: Array, arm: int) -> str:
         """Pose 2 and 3 must differ from those before. Only then a wrong sign shows."""

@@ -75,6 +75,34 @@ def test_no_program_stays_on_the_ur3_if_the_fr5_is_not_there(ur):
     assert ur.do("ur.state['robot_status_bits']") & 2 == 0  # no program runs
 
 
+def test_a_ur3_that_cannot_be_asked_for_its_weight_does_not_become_loose(ur, monkeypatch):
+    """A break in the line looked like an old PolyScope version that does not know the weight."""
+    from vla_fr5 import ur3
+
+    leader = ur3.Ur3Leader("127.0.0.1")
+    assert leader.payload_kg() == 0
+    monkeypatch.setattr(ur3, "TIMEOUT_S", 0.3)
+    os.kill(ur.proc.pid, signal.SIGSTOP)
+    with pytest.raises(DriverError, match="could not be asked which weight"):
+        leader.payload_kg()
+
+
+@pytest.fixture
+def old():
+    made = Remote(version=(3, 5, 1, 10661), missing=("payload",))
+    yield made
+    made.proc.kill()
+    made.proc.join(5)
+
+
+def test_an_old_ur3_without_this_value_says_so(old):
+    from vla_fr5.ur3 import Ur3Leader
+
+    leader = Ur3Leader("127.0.0.1")
+    assert leader.payload_kg() is None
+    assert "weight" not in leader.details()
+
+
 @pytest.mark.parametrize("kg", [0.7, float("nan")])
 def test_the_ur3_does_not_become_loose_with_another_weight(ur, kg):
     """Whatever was tested before: this is the last moment at which the arm can still be saved."""
