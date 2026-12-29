@@ -184,7 +184,8 @@ def describe(config: Config, episode: Episode, speed: float) -> str:
 
 CHECKLIST = """
 THE FR5 WILL MOVE. Check each point first:
-  1. The emergency stop is in your hand, and you have tested it today.
+  1. A second person has the emergency stop of the FR5 in their hand, watches only the FR5, and
+     has tested it today.
   2. Nobody is within reach of the FR5, and nobody can walk in.
   3. The objects stand as they did in the recording, or the table is empty. The FR5 repeats angles.
      It sees nothing, and pushes away whatever is in its path.

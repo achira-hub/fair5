@@ -65,7 +65,7 @@ function chrome() {
   const real = s.tests.some((t) => t.moves && !t.locked);
   mode.className = s.practice ? "practice" : s.motion && real ? "motion" : "reads";
   mode.textContent = s.practice ? "Practice. Nothing real is connected."
-    : s.motion && real ? "The FR5 can move while the pedal is held. Keep the emergency stop in your hand."
+    : s.motion && real ? "The FR5 can move while the pedal is held. A second person holds its emergency stop."
       : "Real robots. No test can move the FR5, but some make the UR3 loose.";
   $("stop").disabled = !running();
   const [kind, name] = route();

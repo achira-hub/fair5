@@ -25,7 +25,8 @@ from .bench.tests import ALL, BY_NAME, DAILY, FIRST_SPEED, STEP_UP
 from .config import Config, ConfigError
 
 BEFORE = (
-    "The emergency stop is in your hand or a second person's hand, and was tested today",
+    "A second person has the emergency stop of the FR5 in their hand, watches only the FR5, and "
+    "has tested it today",
     "Nobody is within reach of the FR5, and nobody can walk in",
     "The table is clear, and the FR5 can move without touching anything, its cables or itself",
     "Speed limit, joint limits and collision detection are on in the FR5's own controller",

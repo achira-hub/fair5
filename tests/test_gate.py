@@ -3,6 +3,7 @@
 import json
 from dataclasses import replace
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -786,6 +787,18 @@ def test_the_question_about_the_fingers_comes_before_the_start(monkeypatch, moti
     monkeypatch.setattr(gate, "hold_the_ur3", lambda config: asked.append("UR3"))
     cli.ask_first("follow", real(*MIXED, "gripper.driver=my_gripper:Gripper"), motion)
     assert asked == ["fingers"] * motion + ["UR3"]
+
+
+def test_every_text_gives_the_emergency_stop_to_a_second_person():
+    """Whoever steers has no hand free, and looks at the task instead of the FR5."""
+    from vla_fr5 import replay, run_model
+    from vla_fr5.bench import motion
+
+    for text in (gate.BEFORE[0], motion.BEFORE[0], replay.CHECKLIST, run_model.CHECKLIST):
+        first = " ".join(text.partition("2. ")[0].split())
+        assert "A second person has the emergency stop of the FR5 in their hand" in first
+    page = Path(gate.__file__).parent / "web/static/app.js"
+    assert "A second person holds its emergency stop" in page.read_text()
 
 
 def test_settings_that_are_partly_made_up_say_so(monkeypatch, capsys):

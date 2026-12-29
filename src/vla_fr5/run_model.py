@@ -48,7 +48,8 @@ HARDLY_MOVED = """  The arm hardly moved. Usual causes: it did not stand where t
 
 CHECKLIST = """
 THE FR5 WILL MOVE BY ITSELF, AND NOBODY KNOWS EXACTLY WHERE. Check each point first:
-  1. The emergency stop is in your hand, and you have tested it today.
+  1. A second person has the emergency stop of the FR5 in their hand, watches only the FR5, and
+     has tested it today.
   2. Nobody is within reach of the FR5, and nobody can walk in.
   3. `check-model` and a dry run with this model went well.
   4. The cameras stand exactly as they did in the recordings.
