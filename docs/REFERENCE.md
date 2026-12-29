@@ -2,7 +2,7 @@
 
 Every command, setting and safety rule. New to the project? Start with the [front page](../README.md), then the [step-by-step guide](GUIDE.md).
 
-> **Safety.** This software does not replace the hardware emergency stop or the robots' own safety settings. Set the FR5's own joint limits, speed limits and collision detection on its controller first. Keep one hand on the emergency stop whenever the FR5 can move, and keep people out of its reach.
+> **Safety.** This software does not replace the hardware emergency stop or the robots' own safety settings. Set the FR5's own joint limits, speed limits and collision detection on its controller first. Whenever the FR5 can move, a second person holds its emergency stop and watches only the FR5. Everybody stays out of its reach.
 
 - [What works now](#what-works-now)
 - [Commands](#commands)

@@ -252,7 +252,7 @@ Wait until the output on the GPU computer says `Policy server ready`. Then test 
 > **This moves the real FR5 by itself, and nobody knows exactly where.** It is locked until phase 4 is approved.
 >
 > - Never run a model that was `NOT USABLE` in step 5 or 6.
-> - Keep the emergency stop in your hand, and everybody out of reach.
+> - A second person holds the emergency stop and watches only the FR5. Everybody stays out of its reach.
 > - The FR5 must be switched on and enabled on its pendant, with its own speed limit, joint limits and collision detection on. The program never does this for you.
 > - Clear the table of everything that must not be hit.
 
